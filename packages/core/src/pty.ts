@@ -5,6 +5,8 @@ import type { Disp, Opts, Proc } from "#pty"
 import { Context, Effect, Layer, Schema, Types } from "effect"
 import { Pty } from "@opencode/schema/pty"
 import { Bus } from "./bus.js"
+import { EnvironmentHost } from "./environment/host.js"
+import { Environment } from "./environment/index.js"
 import { Location } from "./location.js"
 import { ShellSelect } from "./shell/select.js"
 import { lazy } from "./util/lazy.js"
@@ -83,10 +85,15 @@ export class ExitedError extends Schema.TaggedError<ExitedError>()("Pty.ExitedEr
   ptyID: ID,
 }) {}
 
+/** The runtime cannot host pseudo-terminals, which need a local host process. */
+export class UnavailableError extends Schema.TaggedError<UnavailableError>()("Pty.UnavailableError", {
+  message: Schema.String,
+}) {}
+
 export interface Interface {
   readonly list: () => Effect.Effect<Info[]>
   readonly get: (id: ID) => Effect.Effect<Info, NotFoundError>
-  readonly create: (input: CreateInput) => Effect.Effect<Info>
+  readonly create: (input: CreateInput) => Effect.Effect<Info, UnavailableError>
   readonly update: (id: ID, input: UpdateInput) => Effect.Effect<Info, NotFoundError>
   readonly remove: (id: ID) => Effect.Effect<void, NotFoundError>
   readonly write: (id: ID, data: string) => Effect.Effect<void, NotFoundError>
@@ -99,6 +106,8 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const environment = yield* Environment.Service
+    const host = yield* EnvironmentHost.Service
     const location = yield* Location.Service
     const shell = yield* ShellSelect.Service
     const context = yield* Effect.context()
@@ -169,6 +178,10 @@ const layer = Layer.effect(
     })
 
     const create = Effect.fn("Pty.create")(function* (input: CreateInput) {
+      if (!host.available)
+        return yield* new UnavailableError({ message: "PTY sessions are not available in this runtime" })
+      if (!environment.local)
+        return yield* new UnavailableError({ message: "PTY sessions are not available for this location" })
       const id = ID.ascending()
       const command = input.command || (yield* shell.resolve({ priority: "config" }))
       const args = ShellSelect.login(command) ? [...(input.args ?? []), "-l"] : [...(input.args ?? [])]
@@ -312,5 +325,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [Bus.node, Location.node, ShellSelect.node],
+  deps: [Bus.node, Environment.node, EnvironmentHost.node, Location.node, ShellSelect.node],
 })
