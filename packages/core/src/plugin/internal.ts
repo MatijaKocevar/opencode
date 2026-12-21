@@ -63,6 +63,7 @@ import { WebSearch } from "../websearch.js"
 import { Ripgrep } from "../ripgrep.js"
 import { RipgrepBinary } from "../ripgrep/binary.js"
 import { Automation } from "../automation.js"
+import { SecureInput } from "../secure-input.js"
 import { Session } from "../session.js"
 import { SessionCompaction } from "../session/compaction.js"
 import { SessionContext } from "../session/context.js"
@@ -186,6 +187,7 @@ const nodes = [
   Mcp.node,
   Npm.node,
   Permission.node,
+  SecureInput.node,
   Form.node,
   ProviderRefresh.node,
   Reference.node,

@@ -1392,6 +1392,37 @@ pub fn permission_reply(input: &PermissionReplyInput) -> Call<()> {
     call
 }
 
+/// `GET /api/secure-input` (`list`)
+pub fn secure_input_list(input: &SecureInputListInput) -> Call<SecureInputListOutput> {
+    let mut call = Call::new("GET", "/api/secure-input".to_owned(), Reply::Json, 200, &[400, 401, 404]);
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    call
+}
+
+/// `POST /api/secure-input/:requestID/submit` (`submit`)
+pub fn secure_input_submit(input: &SecureInputSubmitInput) -> Call<()> {
+    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404]);
+    call.path = format!("/api/secure-input/{}/submit", call.param(&input.request_id));
+    call.object();
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    call.field("input", &input.input);
+    call
+}
+
+/// `POST /api/secure-input/:requestID/cancel` (`cancel`)
+pub fn secure_input_cancel(input: &SecureInputCancelInput) -> Call<()> {
+    let mut call = Call::new("POST", String::new(), Reply::Empty, 204, &[400, 401, 404]);
+    call.path = format!("/api/secure-input/{}/cancel", call.param(&input.request_id));
+    if let Some(value) = &input.location {
+        call.query("location", value);
+    }
+    call
+}
+
 /// `GET /api/fs/read/*` (`read`)
 pub fn file_read(input: &FileReadInput) -> Call<bytes::Bytes> {
     let mut call = Call::new("GET", String::new(), Reply::Binary, 200, &[400, 401, 404, 503]);
@@ -3317,6 +3348,24 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 request_id: field(input, "requestID")?,
                 decision: field(input, "decision")?,
                 message: field(input, "message")?,
+            })
+            .cast())
+        })()),
+        "secureInput.list" => {
+            Some((|| Ok(secure_input_list(&SecureInputListInput { location: field(input, "location")? }).cast()))())
+        }
+        "secureInput.submit" => Some((|| {
+            Ok(secure_input_submit(&SecureInputSubmitInput {
+                request_id: field(input, "requestID")?,
+                location: field(input, "location")?,
+                input: field(input, "input")?,
+            })
+            .cast())
+        })()),
+        "secureInput.cancel" => Some((|| {
+            Ok(secure_input_cancel(&SecureInputCancelInput {
+                request_id: field(input, "requestID")?,
+                location: field(input, "location")?,
             })
             .cast())
         })()),

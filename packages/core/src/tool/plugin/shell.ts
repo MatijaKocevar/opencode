@@ -173,7 +173,6 @@ const DurableData = Schema.Struct({
   background: Schema.Boolean,
   automation: Schema.Boolean,
   timeoutBackgrounds: Schema.Boolean,
-  interactive: Schema.optionalKey(Schema.Boolean),
   ...ShellPersistent.fields,
 })
 type Data = typeof DurableData.Type
@@ -253,7 +252,7 @@ const backgroundResult = (info: ShellSchema.Info, now: number, timeout?: number)
 
 // The result of a secure-input call the user moved to the background. Its PTY belongs to the
 // interactive execution, so the completion notice carries the output instead of a stream file.
-const secureBackgroundResult = (started: number, now: number) => ({
+const secureBackgroundResult = (started: number, now: number): Output => ({
   output: "Command moved to the background. You will be notified when it finishes.",
   wallTimeSeconds: Math.max(0, now - started) / 1_000,
   truncated: false,
@@ -323,42 +322,38 @@ const notifySecure = Effect.fnUntraced(function* (
     readonly id: string
     readonly command: string
     readonly settled: Deferred.Deferred<Output>
-    readonly worker?: boolean
-    readonly isClosed?: () => Effect.Effect<boolean>
   },
 ) {
   const info = (yield* jobs.wait({ id: input.id })).info
   if (!info || info.status === "running") return
-  if (input.worker && info.status === "cancelled" && !(yield* jobs.isCancelled(input.id))) return
-  if (
-    CodeModeAgents.isStopping(input.sessionID) ||
-    (input.worker && !CodeModeAgents.isOpenWorker(input.sessionID)) ||
-    (input.isClosed !== undefined && (yield* input.isClosed())) ||
-    !(yield* jobs.deliver(input.id))
-  ) {
-    if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
-    return
-  }
   const output = info.status === "completed" ? yield* Deferred.await(input.settled) : undefined
-  const text = output ? (info.output ?? "") : info.status === "error" ? (info.error ?? "Command failed") : "Cancelled"
-  // A session deleted while its command ran has no one left to tell.
+  const text = output
+    ? resultMessages(output, false).join("\n\n")
+    : info.status === "error"
+      ? (info.error ?? "Command failed")
+      : "Cancelled"
   yield* sessions
     .synthetic({
-      ...(info.notificationID ? { id: info.notificationID } : {}),
       sessionID: input.sessionID,
       description: input.command,
-      ...(input.worker ? { resume: false } : {}),
       ...ShellResult.notification({
         jobID: input.id,
         shellID: input.id,
         command: input.command,
         state: info.status,
         text,
-        output,
+        ...(output
+          ? {
+              output: {
+                output: output.output,
+                truncated: false,
+                ...(output.exit === undefined ? {} : { exit: output.exit }),
+              },
+            }
+          : {}),
       }),
     })
     .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.void))
-  if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
 })
 
 // Waits for the command to end and reads what it printed.
@@ -599,27 +594,6 @@ export const Plugin = {
         }),
       )
 
-    const notifySecureWhenDone = (
-      sessionID: SessionSchema.ID,
-      id: string,
-      command: string,
-      settled: Deferred.Deferred<Output>,
-    ) =>
-      shell.watch(
-        notifySecure(sessions, jobs, {
-          sessionID,
-          id,
-          command,
-          settled,
-          worker: CodeModeAgents.isOpenWorker(sessionID),
-          isClosed: () =>
-            sessions.get(sessionID).pipe(
-              Effect.map((session) => CodeModeAgents.isClosedWorker(session.id, session.metadata)),
-              Effect.orElseSucceed(() => false),
-            ),
-        }),
-      )
-
     // Stops the command of a call the user asked to stop, and fails the call with the output so far. The command
     // stays observable, output file included.
     const cancelled = Effect.fnUntraced(function* (info: ShellSchema.Info, jobID: string) {
@@ -641,30 +615,43 @@ export const Plugin = {
       })
     })
 
-    // The calls started in this process, by shell ID: what `wait` and `cancel` need that JSON cannot hold. A call
-    // waited on after a resume in another process finds nothing here and reconnects to its shell by ID.
+    const notifyWhenDoneSecure = (
+      sessionID: SessionSchema.ID,
+      id: string,
+      command: string,
+      settled: Deferred.Deferred<Output>,
+    ) => shell.watch(notifySecure(sessions, jobs, { sessionID, id, command, settled }))
+
     const cancelledSecure = Effect.fnUntraced(function* (jobID: string) {
       yield* jobs.cancel(jobID).pipe(Effect.ignore)
-      return yield* new ToolFailure({
-        message: "Command interrupted by the user.",
-        metadata: { interrupted: true, truncated: false },
-      })
+      return yield* new ToolFailure({ message: "Command interrupted by the user." })
     })
 
-    const running = new Map<
-      string,
-      {
-        readonly info: ShellSchema.Info
-        readonly stopped: Deferred.Deferred<void>
-        readonly listener: Fiber.Fiber<unknown> | undefined
-        readonly started:
-          { readonly job: { readonly id: string }; readonly settled: Deferred.Deferred<Output> } | undefined
-        // The timeout the result reports: a before hook may change it, and backgrounding clears it.
-        readonly timeout: { value: number }
-        // Set for an interactive command running on a PTY instead of a Shell entry.
-        readonly interactive?: { readonly startedAt: number }
-      }
-    >()
+    type RunningEntry =
+      | {
+          readonly kind: "shell"
+          readonly info: ShellSchema.Info
+          readonly stopped: Deferred.Deferred<void>
+          readonly listener: Fiber.Fiber<unknown> | undefined
+          readonly started:
+            { readonly job: { readonly id: string }; readonly settled: Deferred.Deferred<Output> } | undefined
+          // The timeout the result reports: a before hook may change it, and backgrounding clears it.
+          readonly timeout: { value: number }
+        }
+      | {
+          readonly kind: "secure"
+          readonly startedAt: number
+          readonly command: string
+          readonly stopped: Deferred.Deferred<void>
+          readonly listener: Fiber.Fiber<unknown> | undefined
+          readonly started: { readonly job: { readonly id: string }; readonly settled: Deferred.Deferred<Output> }
+          // The timeout the result reports, and backgrounding clears it.
+          readonly timeout: { value: number }
+        }
+
+    // The calls started in this process, by shell ID: what `wait` and `cancel` need that JSON cannot hold. A call
+    // waited on after a resume in another process finds nothing here and reconnects to its shell by ID.
+    const running = new Map<string, RunningEntry>()
     const release = (shellID: string) =>
       Effect.suspend(() => {
         const entry = running.get(shellID)
@@ -734,80 +721,77 @@ export const Plugin = {
               ),
             )
             const wantsInteractive = input.interactive ?? SecureInput.isInteractiveCommand(input.command)
-            if (wantsInteractive && target.environment.local) {
+            if (wantsInteractive) {
               const secureInput = yield* Effect.serviceOption(SecureInput.Service)
               if (Option.isSome(secureInput)) {
+                if (!target.environment.local)
+                  return yield* new ToolFailure({
+                    message: "Interactive secure input is only available for local commands.",
+                  })
+                const baseEnv = process.env
+                const env: Record<string, string> = {}
+                for (const [key, value] of Object.entries({
+                  ...baseEnv,
+                  TERM: "xterm-256color",
+                  OPENCODE_TERMINAL: "1",
+                })) {
+                  if (value !== undefined) env[key] = value
+                }
+                env.AGENT = "1"
+                env.OPENCODE = "1"
+                env.AI_AGENT ||= "opencode"
+                env.OPENCODE_SESSION_ID = context.sessionID
                 const invocation: ShellCreateBefore = {
                   command: input.command,
                   cwd,
                   timeout,
                   shell: yield* compatibleShell,
-                  env: { ...process.env, TERM: "xterm-256color", OPENCODE_TERMINAL: "1" },
+                  env,
                 }
-                invocation.env.AGENT = "1"
-                invocation.env.OPENCODE = "1"
-                invocation.env.AI_AGENT ||= "opencode"
-                invocation.env.OPENCODE_SESSION_ID = context.sessionID
                 const prepared = yield* restore(
                   Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart),
                 )
                 const final = persistent ? 0 : prepared.timeout
                 finalTimeout.value = final
                 invocation.timeout = timeoutBackgrounds ? 0 : final
-                const started = yield* Clock.currentTimeMillis
-                const id = ID.create()
+                const startedAt = yield* Clock.currentTimeMillis
+                const id = ID.ascending()
                 const settled = yield* Deferred.make<Output>()
                 const job = yield* jobs.start({
                   id,
                   type: name,
                   title: input.command,
-                  metadata: {
-                    sessionID: context.sessionID,
-                    shellID: id,
-                    ...(background ? { background: true } : {}),
-                  },
+                  metadata: { sessionID: context.sessionID, shellID: id },
                   run: Effect.gen(function* () {
                     const result = yield* secureInput.value.execute({
-                      command: input.command,
+                      command: invocation.command,
                       cwd: invocation.cwd,
-                      env: Object.fromEntries(
-                        Object.entries(invocation.env).filter(
-                          (entry): entry is [string, string] => entry[1] !== undefined,
-                        ),
-                      ),
+                      env: invocation.env as Record<string, string>,
                       sessionID: context.sessionID,
-                      // The call's deadline is enforced by the job below, which moves the
-                      // command to the background instead of killing its prompt.
+                      // The call's deadline is enforced by the job, which moves the command
+                      // to the background instead of killing its prompt.
                       timeout: 0,
                     })
                     const finished = yield* Clock.currentTimeMillis
                     const output: Output = {
                       output: result.output ?? "",
-                      exit: result.exitCode ?? undefined,
+                      ...(result.exitCode === null ? {} : { exit: result.exitCode }),
                       status: "completed",
                       truncated: false,
-                      wallTimeSeconds: Math.max(0, finished - started) / 1_000,
+                      wallTimeSeconds: Math.max(0, finished - startedAt) / 1_000,
                     }
                     yield* Deferred.succeed(settled, output)
-                    return resultMessages(output, waitOffered(flags), finalTimeout.value).join("\n\n")
+                    return resultMessages(output, false, finalTimeout.value).join("\n\n")
                   }),
                 })
                 running.set(id, {
-                  info: {
-                    id,
-                    status: "running",
-                    command: input.command,
-                    cwd: invocation.cwd,
-                    shell: invocation.shell,
-                    file: "",
-                    metadata: { sessionID: context.sessionID, shellID: id },
-                    time: { started },
-                  },
+                  kind: "secure",
+                  startedAt,
+                  command: input.command,
                   stopped,
                   listener,
                   started: { job, settled },
                   timeout: finalTimeout,
-                  interactive: { startedAt: started },
                 })
                 data = {
                   shellID: id,
@@ -817,7 +801,6 @@ export const Plugin = {
                   ...(persistent ? ShellPersistent.marked : {}),
                   automation: context.automation !== undefined,
                   timeoutBackgrounds,
-                  interactive: true,
                 }
                 return data
               }
@@ -910,7 +893,7 @@ export const Plugin = {
                   .pipe(Effect.ignore, Effect.andThen(shell.stop(info.id, "killed").pipe(Effect.ignore))),
               ),
             )
-            running.set(info.id, { info, stopped, listener, started, timeout: finalTimeout })
+            running.set(info.id, { kind: "shell", info, stopped, listener, started, timeout: finalTimeout })
             data = {
               shellID: info.id,
               command: input.command,
@@ -939,7 +922,11 @@ export const Plugin = {
         const entry = running.get(data.shellID)
         const timeout = entry?.timeout ?? { value: data.timeout }
         const output = yield* (
-          entry === undefined ? reconnect(data, context) : settle(data, entry, context, timeout)
+          entry === undefined
+            ? reconnect(data, context)
+            : entry.kind === "secure"
+              ? settleSecure(data, entry, context, timeout)
+              : settle(data, entry, context, timeout)
         ).pipe(Effect.ensuring(release(data.shellID)))
         // A Code Mode or automation command its timeout stopped fails the call; the script may catch it.
         if ((context.codemode === true || data.automation) && "timeout" in output && output.timeout)
@@ -963,63 +950,13 @@ export const Plugin = {
 
     const settle = (
       data: Data,
-      entry: NonNullable<ReturnType<typeof running.get>>,
+      entry: Extract<RunningEntry, { kind: "shell" }>,
       context: Tool.Context,
       finalTimeout: { value: number },
     ) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
-          const { info, stopped, started, interactive } = entry
-          if (interactive) {
-            if (started === undefined)
-              return yield* new ToolFailure({ message: "The interactive shell call has no job." })
-            const { job, settled } = started
-            // Stopped while the command was starting: stop it now.
-            if (yield* Deferred.isDone(stopped)) return yield* cancelledSecure(job.id)
-
-            if (data.background) {
-              yield* jobs.background(job.id)
-              yield* notifySecureWhenDone(context.sessionID, job.id, info.command, settled)
-              return secureBackgroundResult(interactive.startedAt, yield* Clock.currentTimeMillis)
-            }
-
-            const waiting = jobs.block({ id: job.id, sessionID: context.sessionID })
-            const blocked =
-              data.timeoutBackgrounds && finalTimeout.value > 0
-                ? waiting.pipe(
-                    Effect.timeoutOption(finalTimeout.value),
-                    Effect.flatMap((result) =>
-                      Option.isSome(result)
-                        ? Effect.succeed(result.value)
-                        : jobs
-                            .background(job.id)
-                            .pipe(
-                              Effect.map((info) =>
-                                info ? { type: "backgrounded" as const, info, timedOut: true } : undefined,
-                              ),
-                            ),
-                    ),
-                  )
-                : waiting
-            const outcome = yield* restore(
-              Effect.raceFirst(
-                blocked.pipe(Effect.map((result) => ({ type: "settled" as const, result }))),
-                Deferred.await(stopped).pipe(Effect.as({ type: "cancelled" as const })),
-              ),
-            )
-            if (outcome.type === "cancelled") return yield* cancelledSecure(job.id)
-            const result = outcome.result
-            if (result?.type === "backgrounded") {
-              finalTimeout.value = 0
-              yield* notifySecureWhenDone(context.sessionID, job.id, info.command, settled)
-              return secureBackgroundResult(interactive.startedAt, yield* Clock.currentTimeMillis)
-            }
-            if (result?.info.status === "error")
-              return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
-            if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
-
-            return yield* Deferred.await(settled)
-          }
+          const { info, stopped, started } = entry
           if (started === undefined) {
             const output = yield* restore(finished(shell, info))
             yield* shell.release(info.id).pipe(Effect.ignore)
@@ -1079,15 +1016,63 @@ export const Plugin = {
         }),
       )
 
+    const settleSecure = (
+      data: Data,
+      entry: Extract<RunningEntry, { kind: "secure" }>,
+      context: Tool.Context,
+      finalTimeout: { value: number },
+    ) =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const { job, settled } = entry.started
+          // Stopped while the command was starting: stop it now.
+          if (yield* Deferred.isDone(entry.stopped)) return yield* cancelledSecure(job.id)
+
+          if (data.background) {
+            yield* jobs.background(job.id)
+            yield* notifyWhenDoneSecure(context.sessionID, job.id, entry.command, settled)
+            return secureBackgroundResult(entry.startedAt, yield* Clock.currentTimeMillis)
+          }
+
+          const waiting = jobs.block({ id: job.id, sessionID: context.sessionID })
+          const blocked =
+            data.timeoutBackgrounds && finalTimeout.value > 0
+              ? waiting.pipe(
+                  Effect.timeoutOption(finalTimeout.value),
+                  Effect.flatMap((result) =>
+                    Option.isSome(result)
+                      ? Effect.succeed(result.value)
+                      : jobs
+                          .background(job.id)
+                          .pipe(Effect.map((info) => (info ? { type: "backgrounded" as const, info } : undefined))),
+                  ),
+                )
+              : waiting
+          const outcome = yield* restore(
+            Effect.raceFirst(
+              blocked.pipe(Effect.map((result) => ({ type: "settled" as const, result }))),
+              Deferred.await(entry.stopped).pipe(Effect.as({ type: "cancelled" as const })),
+            ),
+          )
+          if (outcome.type === "cancelled") return yield* cancelledSecure(job.id)
+          const result = outcome.result
+          if (result?.type === "backgrounded") {
+            finalTimeout.value = 0
+            yield* notifyWhenDoneSecure(context.sessionID, job.id, entry.command, settled)
+            return secureBackgroundResult(entry.startedAt, yield* Clock.currentTimeMillis)
+          }
+          if (result?.info.status === "error")
+            return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))
+          if (result?.info.status === "cancelled") return yield* Effect.fail(new Error("Command cancelled"))
+          return yield* Deferred.await(settled)
+        }),
+      )
+
     // After a resume in another process: the command is found by its shell ID, still running or already exited.
     const reconnect = Effect.fnUntraced(function* (data: Data, context: Tool.Context) {
       const id = data.shellID
       if (!Schema.is(ID)(id))
         return yield* new ToolFailure({ message: `The durable shell call has an invalid shell ID: ${id}` })
-      if (data.interactive)
-        return yield* new ToolFailure({
-          message: `The interactive shell command ${id} is no longer available. It may have been lost with the server that ran it.`,
-        })
       const info = yield* shell.get(id).pipe(
         Effect.catchTag("Shell.NotFoundError", () =>
           Effect.fail(
@@ -1129,10 +1114,6 @@ export const Plugin = {
       Effect.gen(function* () {
         yield* release(data.shellID)
         if (!Schema.is(ID)(data.shellID)) return
-        if (data.interactive) {
-          yield* jobs.cancel(data.shellID).pipe(Effect.ignore)
-          return
-        }
         // A handed-over daemon command is resumed by the next server, which still needs the finished command.
         if (!data.automation && shell.handoffPrepared(data.shellID)) return
         // The call is over without reading a result, so nothing needs the shell kept.

@@ -134,6 +134,9 @@ impl Client {
     endpoint!(" `GET /api/session/:sessionID/permission` (`list`)", permission_list, permission_list_call, data, PermissionListOutput, input: PermissionListInput);
     endpoint!(" `GET /api/session/:sessionID/permission/:requestID` (`get`)", permission_get, permission_get_call, data, PermissionGetOutput, input: PermissionGetInput);
     endpoint!(" `POST /api/session/:sessionID/permission/:requestID/reply` (`reply`)", permission_reply, permission_reply_call, empty, (), input: PermissionReplyInput);
+    endpoint!(" `GET /api/secure-input` (`list`)", secure_input_list, secure_input_list_call, json, SecureInputListOutput, input: SecureInputListInput);
+    endpoint!(" `POST /api/secure-input/:requestID/submit` (`submit`)", secure_input_submit, secure_input_submit_call, empty, (), input: SecureInputSubmitInput);
+    endpoint!(" `POST /api/secure-input/:requestID/cancel` (`cancel`)", secure_input_cancel, secure_input_cancel_call, empty, (), input: SecureInputCancelInput);
     endpoint!(" `GET /api/fs/read/*` (`read`)", file_read, file_read_call, binary, bytes::Bytes, input: FileReadInput);
     endpoint!(" `GET /api/fs/list` (`list`)", file_list, file_list_call, json, FileListOutput, input: FileListInput);
     endpoint!(" `GET /api/fs/find` (`find`)", file_find, file_find_call, json, FileFindOutput, input: FileFindInput);

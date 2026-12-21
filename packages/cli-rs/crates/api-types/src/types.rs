@@ -8502,6 +8502,45 @@ pub struct PermissionReplyInput {
     pub message: Option<String>,
 }
 
+/// Input of `Client::secure_input_list`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SecureInputListInput {
+    pub location: Option<LocationQueryInput>,
+}
+
+string_type!(SecureInputID, "`SecureInput.ID`");
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SecureInputRequest {
+    pub id: SecureInputID,
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SecureInputListOutput {
+    pub location: LocationPublicRef,
+    pub data: Vec<SecureInputRequest>,
+}
+
+/// Input of `Client::secure_input_submit`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SecureInputSubmitInput {
+    pub request_id: SecureInputID,
+    pub location: Option<LocationQueryInput>,
+    pub input: String,
+}
+
+/// Input of `Client::secure_input_cancel`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SecureInputCancelInput {
+    pub request_id: SecureInputID,
+    pub location: Option<LocationQueryInput>,
+}
+
 /// Input of `Client::file_read`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FileReadInput {
@@ -9013,6 +9052,63 @@ pub struct PermissionReplied {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<LocationRef>,
     pub data: PermissionRepliedData,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SecureInputAskedData {
+    pub id: SecureInputID,
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SecureInputAsked {
+    pub id: EventID,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub created: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+    pub r#type: tag::SecureInputAsked,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationRef>,
+    pub data: SecureInputAskedData,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SecureInputRepliedData {
+    #[serde(rename = "sessionID")]
+    pub session_id: SessionID,
+    #[serde(rename = "requestID")]
+    pub request_id: SecureInputID,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SecureInputReplied {
+    pub id: EventID,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub created: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+    pub r#type: tag::SecureInputReplied,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationRef>,
+    pub data: SecureInputRepliedData,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SecureInputRejected {
+    pub id: EventID,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub created: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<IndexMap<String, serde_json::Value>>,
+    pub r#type: tag::SecureInputRejected,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationRef>,
+    pub data: SecureInputRepliedData,
 }
 
 /// Any value but `null`.
@@ -10330,6 +10426,9 @@ pub enum V2Event {
     ReferenceUpdated(ReferenceUpdated),
     PermissionAsked(PermissionAsked),
     PermissionReplied(PermissionReplied),
+    SecureInputAsked(SecureInputAsked),
+    SecureInputReplied(SecureInputReplied),
+    SecureInputRejected(SecureInputRejected),
     PluginUpdated(PluginUpdated),
     ProjectUpdated(ProjectUpdated),
     WorktreeUpdated(WorktreeUpdated),
@@ -10453,6 +10552,9 @@ impl V2Event {
             Some("reference.updated") => raw.variant().map(Self::ReferenceUpdated),
             Some("permission.asked") => raw.variant().map(Self::PermissionAsked),
             Some("permission.replied") => raw.variant().map(Self::PermissionReplied),
+            Some("secure-input.asked") => raw.variant().map(Self::SecureInputAsked),
+            Some("secure-input.replied") => raw.variant().map(Self::SecureInputReplied),
+            Some("secure-input.rejected") => raw.variant().map(Self::SecureInputRejected),
             Some("plugin.updated") => raw.variant().map(Self::PluginUpdated),
             Some("project.updated") => raw.variant().map(Self::ProjectUpdated),
             Some("worktree.updated") => raw.variant().map(Self::WorktreeUpdated),
@@ -10572,6 +10674,9 @@ impl V2Event {
             Self::ReferenceUpdated(value) => value.r#type.as_str(),
             Self::PermissionAsked(value) => value.r#type.as_str(),
             Self::PermissionReplied(value) => value.r#type.as_str(),
+            Self::SecureInputAsked(value) => value.r#type.as_str(),
+            Self::SecureInputReplied(value) => value.r#type.as_str(),
+            Self::SecureInputRejected(value) => value.r#type.as_str(),
             Self::PluginUpdated(value) => value.r#type.as_str(),
             Self::ProjectUpdated(value) => value.r#type.as_str(),
             Self::WorktreeUpdated(value) => value.r#type.as_str(),
@@ -10689,6 +10794,9 @@ impl V2Event {
             Self::ReferenceUpdated(value) => value.id.as_str(),
             Self::PermissionAsked(value) => value.id.as_str(),
             Self::PermissionReplied(value) => value.id.as_str(),
+            Self::SecureInputAsked(value) => value.id.as_str(),
+            Self::SecureInputReplied(value) => value.id.as_str(),
+            Self::SecureInputRejected(value) => value.id.as_str(),
             Self::PluginUpdated(value) => value.id.as_str(),
             Self::ProjectUpdated(value) => value.id.as_str(),
             Self::WorktreeUpdated(value) => value.id.as_str(),
@@ -10806,6 +10914,9 @@ impl V2Event {
             Self::ReferenceUpdated(value) => Some(value.created),
             Self::PermissionAsked(value) => Some(value.created),
             Self::PermissionReplied(value) => Some(value.created),
+            Self::SecureInputAsked(value) => Some(value.created),
+            Self::SecureInputReplied(value) => Some(value.created),
+            Self::SecureInputRejected(value) => Some(value.created),
             Self::PluginUpdated(value) => Some(value.created),
             Self::ProjectUpdated(value) => Some(value.created),
             Self::WorktreeUpdated(value) => Some(value.created),
@@ -10922,6 +11033,9 @@ impl V2Event {
             Self::ReferenceUpdated(value) => value.metadata.as_ref(),
             Self::PermissionAsked(value) => value.metadata.as_ref(),
             Self::PermissionReplied(value) => value.metadata.as_ref(),
+            Self::SecureInputAsked(value) => value.metadata.as_ref(),
+            Self::SecureInputReplied(value) => value.metadata.as_ref(),
+            Self::SecureInputRejected(value) => value.metadata.as_ref(),
             Self::PluginUpdated(value) => value.metadata.as_ref(),
             Self::ProjectUpdated(value) => value.metadata.as_ref(),
             Self::WorktreeUpdated(value) => value.metadata.as_ref(),
@@ -11040,6 +11154,9 @@ impl V2Event {
             | Self::ReferenceUpdated(_)
             | Self::PermissionAsked(_)
             | Self::PermissionReplied(_)
+            | Self::SecureInputAsked(_)
+            | Self::SecureInputReplied(_)
+            | Self::SecureInputRejected(_)
             | Self::PluginUpdated(_)
             | Self::ProjectUpdated(_)
             | Self::WorktreeUpdated(_)
@@ -11157,6 +11274,9 @@ impl V2Event {
             | Self::ReferenceUpdated(_)
             | Self::PermissionAsked(_)
             | Self::PermissionReplied(_)
+            | Self::SecureInputAsked(_)
+            | Self::SecureInputReplied(_)
+            | Self::SecureInputRejected(_)
             | Self::PluginUpdated(_)
             | Self::ProjectUpdated(_)
             | Self::WorktreeUpdated(_)
@@ -11274,6 +11394,9 @@ impl V2Event {
             | Self::ReferenceUpdated(_)
             | Self::PermissionAsked(_)
             | Self::PermissionReplied(_)
+            | Self::SecureInputAsked(_)
+            | Self::SecureInputReplied(_)
+            | Self::SecureInputRejected(_)
             | Self::PluginUpdated(_)
             | Self::ProjectUpdated(_)
             | Self::WorktreeUpdated(_)
@@ -11392,6 +11515,9 @@ pub enum EventKind {
     ReferenceUpdated,
     PermissionAsked,
     PermissionReplied,
+    SecureInputAsked,
+    SecureInputReplied,
+    SecureInputRejected,
     PluginUpdated,
     ProjectUpdated,
     WorktreeUpdated,
@@ -11442,7 +11568,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// How many kinds there are, `Unknown` included.
-    pub const COUNT: usize = 111;
+    pub const COUNT: usize = 114;
 
     /// The kind an event whose `type` is `tag` decodes to.
     pub fn from_tag(tag: &str) -> Self {
@@ -11512,6 +11638,9 @@ impl EventKind {
             "reference.updated" => Self::ReferenceUpdated,
             "permission.asked" => Self::PermissionAsked,
             "permission.replied" => Self::PermissionReplied,
+            "secure-input.asked" => Self::SecureInputAsked,
+            "secure-input.replied" => Self::SecureInputReplied,
+            "secure-input.rejected" => Self::SecureInputRejected,
             "plugin.updated" => Self::PluginUpdated,
             "project.updated" => Self::ProjectUpdated,
             "worktree.updated" => Self::WorktreeUpdated,
@@ -11636,6 +11765,9 @@ impl V2Event {
             Self::ReferenceUpdated(_) => EventKind::ReferenceUpdated,
             Self::PermissionAsked(_) => EventKind::PermissionAsked,
             Self::PermissionReplied(_) => EventKind::PermissionReplied,
+            Self::SecureInputAsked(_) => EventKind::SecureInputAsked,
+            Self::SecureInputReplied(_) => EventKind::SecureInputReplied,
+            Self::SecureInputRejected(_) => EventKind::SecureInputRejected,
             Self::PluginUpdated(_) => EventKind::PluginUpdated,
             Self::ProjectUpdated(_) => EventKind::ProjectUpdated,
             Self::WorktreeUpdated(_) => EventKind::WorktreeUpdated,
@@ -15614,6 +15746,19 @@ impl crate::TaggedError for PermissionNotFoundError {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SecureInputNotFoundError {
+    #[serde(rename = "_tag")]
+    pub tag: String,
+    #[serde(rename = "requestID")]
+    pub request_id: String,
+    pub message: String,
+}
+
+impl crate::TaggedError for SecureInputNotFoundError {
+    const TAG: &'static str = "SecureInputNotFoundError";
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct FileNotFoundError {
     #[serde(rename = "_tag")]
     pub tag: String,
@@ -15998,13 +16143,15 @@ pub mod tag {
         ProviderUpdated = "provider.updated", PtyCreated = "pty.created", PtyDeleted = "pty.deleted",
         PtyExited = "pty.exited", PtyUpdated = "pty.updated", Reasoning = "reasoning",
         ReferenceUpdated = "reference.updated", Remote = "remote", Retry = "retry", Running = "running",
-        Score = "score", Sdk = "sdk", ServerConnected = "server.connected",
-        SessionAgentSelected = "session.agent.selected", SessionArchived = "session.archived",
-        SessionAssetAdded = "session.asset.added", SessionAssetRemoved = "session.asset.removed",
-        SessionAssetUpdated = "session.asset.updated", SessionCompactionDelta = "session.compaction.delta",
-        SessionCompactionEnded = "session.compaction.ended", SessionCompactionFailed = "session.compaction.failed",
-        SessionCompactionStarted = "session.compaction.started", SessionCreated = "session.created",
-        SessionDeleted = "session.deleted", SessionExecutionFailed = "session.execution.failed",
+        Score = "score", Sdk = "sdk", SecureInputAsked = "secure-input.asked",
+        SecureInputRejected = "secure-input.rejected", SecureInputReplied = "secure-input.replied",
+        ServerConnected = "server.connected", SessionAgentSelected = "session.agent.selected",
+        SessionArchived = "session.archived", SessionAssetAdded = "session.asset.added",
+        SessionAssetRemoved = "session.asset.removed", SessionAssetUpdated = "session.asset.updated",
+        SessionCompactionDelta = "session.compaction.delta", SessionCompactionEnded = "session.compaction.ended",
+        SessionCompactionFailed = "session.compaction.failed", SessionCompactionStarted = "session.compaction.started",
+        SessionCreated = "session.created", SessionDeleted = "session.deleted",
+        SessionExecutionFailed = "session.execution.failed",
         SessionExecutionInterrupted = "session.execution.interrupted",
         SessionExecutionStarted = "session.execution.started",
         SessionExecutionSucceeded = "session.execution.succeeded", SessionForked = "session.forked",
