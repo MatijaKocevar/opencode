@@ -44,7 +44,6 @@ pub(super) struct SessionCache {
     pub(super) plans: plan::Plans,
     version: u64,
     edits: bool,
-    script_diffs: bool,
     flatten_cm: bool,
     len: usize,
     pub(super) first_id: Option<String>,
@@ -59,13 +58,12 @@ pub(super) struct SessionCache {
 }
 
 impl SessionCache {
-    fn new(version: u64, edits: bool, script_diffs: bool, flatten_cm: bool, t: &Transcript) -> Self {
+    fn new(version: u64, edits: bool, flatten_cm: bool, t: &Transcript) -> Self {
         let n = t.messages.len();
         Self {
             plans: plan::Plans::default(),
             version,
             edits,
-            script_diffs,
             flatten_cm,
             len: n,
             first_id: t.messages.first().map(|m| m.id().to_owned()),
@@ -78,11 +76,10 @@ impl SessionCache {
         }
     }
 
-    fn reset(&mut self, version: u64, edits: bool, script_diffs: bool, flatten_cm: bool, t: &Transcript) {
+    fn reset(&mut self, version: u64, edits: bool, flatten_cm: bool, t: &Transcript) {
         let n = t.messages.len();
         self.version = version;
         self.edits = edits;
-        self.script_diffs = script_diffs;
         self.flatten_cm = flatten_cm;
         self.len = n;
         self.first_id = t.messages.first().map(|m| m.id().to_owned());
@@ -217,10 +214,9 @@ pub(super) fn of<S: TimelineHost>(
     range: Range<usize>,
     group: bool,
     detail: &crate::detail::Detail,
-    script_diffs: bool,
     flatten_cm: bool,
 ) -> u64 {
-    inner::of(s, t, range, group, detail, script_diffs, flatten_cm)
+    inner::of(s, t, range, group, detail, flatten_cm)
 }
 
 /// Content-complete hash of `range` for detailed rows (`Question`, `Subagent`, `Calls`, and open
@@ -232,13 +228,12 @@ pub(super) fn detail_of<S: TimelineHost>(
     t: &Transcript,
     range: Range<usize>,
     detail: &crate::detail::Detail,
-    script_diffs: bool,
     flatten_cm: bool,
 ) -> u64 {
-    inner::detail_of(s, t, range, detail, script_diffs, flatten_cm)
+    inner::detail_of(s, t, range, detail, flatten_cm)
 }
 
-fn detail_part_hash(p: &Part) -> u64 {
+pub(crate) fn detail_part_hash(p: &Part) -> u64 {
     let mut h = DefaultHasher::new();
     match p {
         Part::Tool(t) => {
@@ -256,7 +251,7 @@ fn detail_part_hash(p: &Part) -> u64 {
     h.finish()
 }
 
-pub(super) fn hash_notice_kind(kind: &opencode_kit::model::NoticeKind, h: &mut impl Hasher) {
+pub(crate) fn hash_notice_kind(kind: &opencode_kit::model::NoticeKind, h: &mut impl Hasher) {
     use opencode_kit::model::{Finished, ModelRef, NoticeKind};
     let hash_model = |m: &ModelRef, h: &mut _| {
         let ModelRef { id, provider, variant } = m;
@@ -275,8 +270,8 @@ pub(super) fn hash_notice_kind(kind: &opencode_kit::model::NoticeKind, h: &mut i
         NoticeKind::Moved { directory, previous } => (directory, previous).hash(h),
         NoticeKind::Instructions { sources } => sources.hash(h),
         NoticeKind::Restart | NoticeKind::Idle(_) => {}
-        NoticeKind::Finished(Finished { agent, subagent, outcome, data, required, shell, child }) => {
-            (agent, subagent, std::mem::discriminant(outcome), data, required, shell, child).hash(h);
+        NoticeKind::Finished(Finished { agent, subagent, outcome, data, required, shell, child, shell_result }) => {
+            (agent, subagent, std::mem::discriminant(outcome), data, required, shell, child, shell_result).hash(h);
         }
         NoticeKind::Job { id, description, script, required, body } => {
             (id, description, script.map(|o| std::mem::discriminant(&o)), required, body).hash(h);
@@ -333,9 +328,8 @@ fn detail_assistant_hash(
 pub(crate) fn steps_from_locs<'a>(
     locs: &[turns::Loc],
     messages: &'a [Message],
-    script_diffs: bool,
 ) -> Option<Vec<Step<'a>>> {
-    locs.iter().map(|loc| loc.step(messages, script_diffs)).collect()
+    locs.iter().map(|loc| loc.step(messages)).collect()
 }
 
 fn strip_container_prefix(mut line: &str) -> &str {
@@ -394,9 +388,26 @@ pub(crate) fn has_mermaid_fence(body: &str) -> bool {
     })
 }
 
-/// Conservative check for GFM Markdown tables (every GFM delimiter line contains both `|` and `-`).
+fn is_table_delimiter_line(line: &str) -> bool {
+    let rest = line.trim_start_matches([' ', '\t', '>']);
+    let (mut pipe, mut dash) = (false, false);
+    for &b in rest.as_bytes() {
+        match b {
+            b'|' => pipe = true,
+            b'-' => dash = true,
+            b':' | b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    pipe && dash
+}
+
+/// Conservative check for GFM Markdown tables: requires a line after the first containing only
+/// optional leading ` `, `\t`, or `>` container prefixes followed by `|`, `-`, `:`, ` `, or `\t`,
+/// with at least one `|` and one `-` (matching `rune-markdown`'s `parse_delimiter_row` and
+/// CommonMark §2.1 `\n` / `\r\n` / `\r` line splitting).
 pub(crate) fn may_have_table(body: &str) -> bool {
-    body.contains('|') && body.contains('\n') && body.lines().any(|l| l.contains('|') && l.contains('-'))
+    body.contains('|') && body.split(['\n', '\r']).skip(1).any(is_table_delimiter_line)
 }
 
 /// Whether `body` contains any fenced code block not starting at column 0 (indented inside a list
@@ -441,13 +452,13 @@ pub(crate) fn markdown_width<S: TimelineHost>(s: &S, body: &str) -> (f32, bool) 
 }
 
 #[inline]
-pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64 {
-    inner::calls_aux_stamp(s, steps)
+pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, session: &str, steps: &[Step<'_>]) -> u64 {
+    inner::calls_aux_stamp(s, session, steps)
 }
 
 pub(super) type LookStamp = (usize, u64, bool, bool, bool, u16, &'static str, [bool; 5], u64, [u64; 2]);
-pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 2], bool);
-pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 4], crate::detail::Detail, [bool; 7], u16, u64);
+pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 2], [bool; 2]);
+pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 4], crate::detail::Detail, [bool; 6], u16, u64);
 pub(super) type SubagentRowStamp = (Option<String>, bool, u64, Option<(u8, Option<i64>, bool)>);
 pub(super) type ToolsAuxStamp<'a> = (Option<&'a str>, u64, u64, u64);
 
@@ -530,19 +541,35 @@ impl<'a> RowMemoContext<'a> {
             s.session_directory(self.base.0),
             steps_disclosure_stamp(s.expanded(), self.base.0, steps),
             crate::copied::stamp(s),
-            calls_aux_stamp(s, steps),
+            calls_aux_stamp(s, self.base.0, steps),
         )
     }
 }
 
+/// Whether any step in `locs` is a `Verb::Started` shell event (or fails to resolve).
+pub(super) fn has_started_shell(messages: &[Message], locs: &[turns::Loc]) -> bool {
+    locs.iter().any(|loc| {
+        let hi = (loc.entry as usize + 1).min(messages.len());
+        let Some(step) = messages.get(..hi).and_then(|slice| loc.step(slice)) else {
+            return true;
+        };
+        crate::activity::label::step_event(&step).is_some_and(|e| {
+            e.kind == crate::activity::events::Kind::Shell && e.verb == crate::activity::events::Verb::Started
+        })
+    })
+}
+
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn events_tile_stamp<S: TimelineHost>(
     s: &S,
+    session: &str,
+    row_key: &str,
+    open: bool,
     locs: &[turns::Loc],
     messages: &[Message],
-    script_diffs: bool,
 ) -> Option<u64> {
-    inner::events_tile_stamp(s, locs, messages, script_diffs)
+    inner::events_tile_stamp(s, session, row_key, open, locs, messages)
 }
 
 #[inline]

@@ -5,8 +5,6 @@
 //! options replacements) are coordinated once per package generation through `sync::TeardownBarrier`,
 //! so this module never stops or restarts `app_half` per window while siblings are still running.
 
-use std::collections::BTreeSet;
-
 use super::super::sources_host::{PackageUpdateKind, PluginSourcesHost};
 use super::fetch::PackageSnapshot;
 use crate::plugin_host::Tier;
@@ -14,19 +12,22 @@ use crate::plugin_host::Tier;
 pub(super) fn reconcile_window_packages(
     host: &mut dyn PluginSourcesHost,
     desired: Vec<(String, PackageSnapshot, u64)>,
+    stop_stale_app_half: bool,
 ) -> bool {
-    let desired_ids: BTreeSet<&str> = desired.iter().map(|(id, _, _)| id.as_str()).collect();
     let mut changed = false;
 
     // Remove any `Tier::Package` plugins in this window that are no longer in `desired`.
     let mut stale: Vec<String> = Vec::new();
     host.visit_package_ids(&mut |id| {
-        if !desired_ids.contains(id) {
+        if !desired.iter().any(|(d, _, _)| d == id) {
             stale.push(id.to_owned());
         }
     });
     for id in stale {
         changed |= host.remove_package_plugin(&id);
+        if stop_stale_app_half {
+            host.stop_package_app_half(&id);
+        }
         host.sidecar_sync_untracked()
             .applied_versions
             .borrow_mut()
@@ -56,14 +57,14 @@ pub(super) fn reconcile_window_packages(
                 // Higher-priority Dev / Override / Bundled / User tier owns this ID.
             }
             Some((idx, _)) if prev_ver != Some(ver) => {
-                // If the package is still awaiting trust / deferred / disabled and only `options`
-                // or `provenance` changed (same files/hash, no error), update in place so a
-                // user's "Not now" deferral or disabled state is preserved without re-prompting.
+                // Disabled packages with unchanged files update metadata in place; running local
+                // packages in the same directory without an app half hot-reload in place.
                 let update = if snap.error.is_none() {
                     host.classify_package_update(
                         idx,
                         snap.origin.dir(),
                         snap.hash.as_deref().unwrap_or_default(),
+                        snap.manifest.app.is_some(),
                     )
                 } else {
                     PackageUpdateKind::Swap
@@ -81,8 +82,10 @@ pub(super) fn reconcile_window_packages(
                         continue;
                     }
                     PackageUpdateKind::Swap => {
-                        // Barrier already drained any previous running generation; swap cleanly.
                         let _ = host.remove_package_plugin(&id);
+                        if stop_stale_app_half {
+                            host.stop_package_app_half(&id);
+                        }
                         host.adopt_package(snap.into_found());
                         changed = true;
                     }

@@ -23,7 +23,7 @@ use super::host::{
     PluginLifecycleHost, PluginLifecycleVmHost, StartInputs, VmOptU64, VmQuery as VQ,
     VmRoAction as VR,
 };
-use super::{drive_host, reap, restart_later, sync};
+use super::{drive_host_inner, reap, restart_later, sync};
 use crate::App;
 
 /// [`LifeEffect::Start`]: plugin `i`'s stores, `.psbcpack` (on `wasm32`), lazy `psychoscript`
@@ -80,11 +80,6 @@ pub(super) fn on_native_store_loaded(host: &mut dyn PluginLifecycleHost, id: &st
         host.run(A::SetLifeDisabled(i));
         host.run_ro(R::ClearPrecompile(id));
         host.run(A::MarkLifecycleDirty);
-        host.run(A::NotifyBrowserPluginChanged(id));
-    } else if !summary.trust_allows {
-        host.run(A::SetLifeAwaitingTrust(i));
-        host.run_ro(R::ClearPrecompile(id));
-        host.run(A::MarkLifecycleDirty);
     } else {
         host.run(A::EnsureEngineAndStartLoaded { index: i, tx: Some(tx) });
     }
@@ -100,17 +95,16 @@ pub(in crate::plugin_host::runtime) fn plugin_folder(origin: &Origin, id: &str) 
         .map_or_else(|| id.to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
-/// Compiles `sources`, reusing `prev` when present and decoding `.psbc` lazily for embedded plugins.
+/// Compiles `sources` lazily (entry module immediately, secondary modules on first `require()`),
+/// reusing unchanged compiled or lazy module slots from `prev` when present.
 pub(in crate::plugin_host::runtime) fn compile_sources(
     sources: &Sources,
-    embedded: bool,
+    _embedded: bool,
     prev: Option<&Compiled>,
 ) -> Option<Compiled> {
-    match (embedded, prev) {
-        (true, Some(p)) => sources.compile_lazy_from(p).ok(),
-        (true, None) => sources.compile_lazy().ok(),
-        (false, Some(p)) => sources.compile_from(p).ok(),
-        (false, None) => sources.compile().ok(),
+    match prev {
+        Some(p) => sources.compile_lazy_from(p).ok(),
+        None => sources.compile_lazy().ok(),
     }
 }
 
@@ -141,7 +135,7 @@ fn start_app_half_host(host: &mut dyn PluginLifecycleVmHost, id: &str) -> bool {
         return false;
     }
     super::super::first_screen::migrate_pairing_keep_screen_active(host.as_lifecycle(), id);
-    let StartInputs { manifest, origin, tier, precompiled, options, provenance } =
+    let StartInputs { manifest, origin, tier, precompiled, options, provenance, server } =
         host.clone_start_inputs(i, false);
     let (catalogs, sources, compiled) = host.resolve_app_half(id, &origin, precompiled, &entry);
     host.ensure_app_half(AppHalfEnsure {
@@ -153,6 +147,7 @@ fn start_app_half_host(host: &mut dyn PluginLifecycleVmHost, id: &str) -> bool {
         compiled,
         options,
         provenance,
+        server,
     });
     true
 }
@@ -172,6 +167,7 @@ fn start_deferred_app_half_host(host: &dyn PluginLifecycleVmHost, found: &Found,
         compiled: None,
         options,
         provenance: found.provenance.clone(),
+        server: found.server.as_deref().map(Arc::from),
     });
 }
 
@@ -181,17 +177,10 @@ fn start_loaded_host(host: &mut dyn PluginLifecycleVmHost, i: usize) {
     if host.query(Q::IsDisabled(&id)) || sync::has_pending_teardown(&id) {
         host.run(A::SetLifeDisabled(i));
         host.run(A::MarkLifecycleDirty);
-        #[cfg(not(target_arch = "wasm32"))]
-        host.run(A::NotifyBrowserPluginChanged(&id));
-        return;
-    }
-    if !host.plugin_summary(i).is_some_and(|s| s.trust_allows) {
-        host.run(A::SetLifeAwaitingTrust(i));
-        host.run(A::MarkLifecycleDirty);
         return;
     }
     super::super::first_screen::migrate_pairing_keep_screen_active(host.as_lifecycle(), &id);
-    let StartInputs { manifest, origin, tier, precompiled, options, provenance } =
+    let StartInputs { manifest, origin, tier, precompiled, options, provenance, server } =
         host.clone_start_inputs(i, true);
     let folder = plugin_folder(&origin, &id);
     let (catalogs, sources, precompiled) =
@@ -225,6 +214,7 @@ fn start_loaded_host(host: &mut dyn PluginLifecycleVmHost, i: usize) {
                 compiled: app_compiled,
                 options,
                 provenance,
+                server,
             });
         }
     }
@@ -238,7 +228,8 @@ fn start_loaded_host(host: &mut dyn PluginLifecycleVmHost, i: usize) {
             error.unwrap_or_else(|| "its setup contributed nothing".to_owned()),
         ),
     };
-    drive_host(host.as_lifecycle_mut(), i, event);
+    let will_retry = spawned.timed_out && host.restarts().can_restart(&id);
+    drive_host_inner(host.as_lifecycle_mut(), i, event, !will_retry);
     if let Some(started_vm) = keep_vm
         && host.vm_opt_u64(VmOptU64::ScriptVmId(i)) != Some(started_vm)
     {
@@ -250,8 +241,6 @@ fn start_loaded_host(host: &mut dyn PluginLifecycleVmHost, i: usize) {
     if host.plugin_summary(i).is_some_and(|s| s.life.is_running()) {
         host.run(A::DormantNoteStarted(i));
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    host.run(A::NotifyBrowserPluginChanged(&id));
 }
 
 pub(in crate::plugin_host::runtime) fn start_app_half_impl(app: &mut App, id: &str) -> bool {

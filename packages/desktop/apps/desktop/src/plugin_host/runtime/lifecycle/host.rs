@@ -22,7 +22,7 @@ use opencode_plugin_runtime::dormant::Record;
 use opencode_plugin_runtime::hot::Prepared;
 #[cfg(not(target_arch = "wasm32"))]
 use opencode_plugin_runtime::machines::{HotEffect, HotEvent};
-use opencode_plugin_runtime::machines::{LifeEffect, LifeEvent, LiveVm, TrustEvent};
+use opencode_plugin_runtime::machines::{LifeEffect, LifeEvent, LiveVm};
 use opencode_plugin_runtime::sources::{Found, Origin, Tier};
 use opencode_plugin_runtime::websocket::WsPayload;
 use opencode_plugin_spec::{DisposeReason, Manifest};
@@ -113,7 +113,7 @@ pub(in crate::plugin_host::runtime) struct FirstScreenPanes<'a> {
 /// Discriminant classification of a plugin's `Life` state without exposing `Box<dyn LiveVm>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::plugin_host::runtime) enum PluginLifeKind {
-    Discovered, Refused, AwaitingTrust, Disabled, Dormant, Loading, Running, Reloading,
+    Discovered, Refused, Disabled, Dormant, Loading, Running, Reloading,
     Errored { has_script: bool },
 }
 
@@ -127,8 +127,6 @@ impl PluginLifeKind {
 pub(in crate::plugin_host::runtime) struct PluginSummary {
     pub(in crate::plugin_host::runtime) tier: Tier,
     pub(in crate::plugin_host::runtime) life: PluginLifeKind,
-    pub(super) trust_allows: bool,
-    pub(super) trust_granting: bool,
     pub(in crate::plugin_host::runtime) has_app_manifest: bool,
     pub(super) has_stores: bool,
     pub(super) has_origin_dir: bool,
@@ -138,7 +136,6 @@ pub(in crate::plugin_host::runtime) struct PluginSummary {
 #[derive(Clone, Copy)]
 pub(in crate::plugin_host::runtime) enum FindPlugin<'a> {
     Id(&'a str),
-    #[cfg(not(target_arch = "wasm32"))]
     Package(&'a str),
     #[cfg(not(target_arch = "wasm32"))]
     Dir { id: &'a str, dir: &'a Path },
@@ -256,13 +253,9 @@ pub(in crate::plugin_host::runtime) enum HostAction<'a> {
     WakeDormantUse(&'a str),
     InsertDisabled(&'a str),
     RemoveDisabled(&'a str),
-    StepTrust { index: usize, event: TrustEvent },
-    StepTrustLocal { index: usize, event: TrustEvent },
     SetLifeDisabled(usize),
-    SetLifeAwaitingTrust(usize),
     CancelRestart(&'a str),
-    #[cfg(not(target_arch = "wasm32"))] RemovePlugin(usize),
-    #[cfg(not(target_arch = "wasm32"))] NotifyBrowserPluginChanged(&'a str),
+    RemovePlugin(usize),
     ClearPrecompiledAt(usize),
     RequestPackageReloadAt(usize),
     #[cfg(target_arch = "wasm32")] RequestEngineLoad,
@@ -287,6 +280,7 @@ pub(in crate::plugin_host::runtime) enum HostBoolAction<'a> {
     #[cfg(not(target_arch = "wasm32"))] AuxSyncRenders(&'a mut Tx),
     PollActiveSleep(&'a mut Tx),
     StartAppHalfEngine(&'a str),
+    NotifyStartFailed(usize),
 }
 
 /// Shared-borrow (`&self`) host side effects dispatched by [`PluginLifecycleHost::run_ro`].
@@ -299,7 +293,7 @@ pub(in crate::plugin_host::runtime) enum RoAction<'a> {
     ForgetServerSources(&'a str),
     #[cfg(not(target_arch = "wasm32"))] OnPackageTeardownCompleted,
     #[cfg(not(target_arch = "wasm32"))] BumpAndWakeAllWindows,
-    #[cfg(not(target_arch = "wasm32"))] ClearPrecompile(&'a str),
+    ClearPrecompile(&'a str),
     #[cfg(not(target_arch = "wasm32"))] CommitAppliedPackageVersion { id: &'a str, target_ver: u64 },
     #[cfg(not(target_arch = "wasm32"))] SettlePendingImageDecodes,
     #[cfg(feature = "alloc-sites")] PublishMemoryVms,
@@ -339,6 +333,7 @@ pub(super) struct StartInputs {
     pub(super) precompiled: Option<Compiled>,
     pub(super) options: Arc<Value>,
     pub(super) provenance: Option<String>,
+    pub(super) server: Option<Arc<str>>,
 }
 
 /// Parameters forwarded to `app_half::ensure` inside the `psychoscript` split chunk.
@@ -351,6 +346,7 @@ pub(super) struct AppHalfEnsure<'a> {
     pub(super) compiled: Option<Compiled>,
     pub(super) options: Arc<Value>,
     pub(super) provenance: Option<String>,
+    pub(super) server: Option<Arc<str>>,
 }
 
 /// Newly constructed and adopted window-half VM returned by [`PluginLifecycleVmHost::spawn_plugin_script`].
@@ -416,6 +412,7 @@ pub(in crate::plugin_host::runtime) trait PluginLifecycleHost {
     fn run_bool_ro(&self, action: RoBoolAction<'_>) -> bool;
     fn find_plugin_by(&self, query: FindPlugin<'_>) -> Option<usize>;
     fn plugin_id(&self, index: usize) -> &str;
+    #[cfg(not(target_arch = "wasm32"))] fn plugin_server(&self, id: &str) -> Option<String>;
     fn plugin_summary(&self, index: usize) -> Option<PluginSummary>;
     fn step_life(&mut self, index: usize, event: LifeEvent) -> StepLifeResult;
     fn stop_vm_engine(&mut self, index: usize, script: Box<dyn LiveVm>, sleeping: bool);
@@ -468,7 +465,6 @@ pub(super) trait PluginLifecycleVmHost: PluginLifecycleHost {
     fn vm_run(&mut self, action: VmAction<'_>);
     fn vm_run_ro(&self, action: VmRoAction<'_>);
     fn half_id(&self, index: usize) -> &str;
-    fn plugin_id_and_dir_files(&self, index: usize) -> (String, Option<DirFiles>);
     fn adopt_dir_snapshot(&mut self, index: usize, files: DirFiles, manifest: Option<Manifest>) -> Result<(), String>;
     fn prepare_reload_sync(&self, index: usize) -> Result<Prepared, String>;
     fn spawn_dir_reload(&self, index: usize);

@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod headless;
+
 use std::cell::RefCell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -28,9 +31,6 @@ use opencode_feature_plugin_boot::page_later::{PageLaterEffect, PageLaterEvent};
 use opencode_feature_plugin_boot::watch_core;
 use opencode_feature_plugin_boot::watch_core::PluginRootWatcher;
 use opencode_plugin_runtime::boot::Boot;
-use opencode_plugin_runtime::capabilities::CapabilitySet;
-#[cfg(target_arch = "wasm32")]
-use opencode_plugin_runtime::dormant::RecordsEvent;
 use opencode_plugin_runtime::dormant::{Record, Wait, Why};
 use opencode_plugin_runtime::machines::LifeEvent;
 use opencode_plugin_runtime::sources::{Found, Origin, Tier};
@@ -39,11 +39,13 @@ use opencode_plugin_spec::PanelMobileKind;
 use rune::Waker;
 use rune::{Tracked, Tx};
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::super::lifecycle;
 #[cfg(target_arch = "wasm32")]
 use super::super::psbc_web;
 use super::super::{
-    app_half, dormant, dormant_sweep, engine, event_wakes, first_screen, hot, lifecycle, plugin,
-    poll_state, sources,
+    app_half, dormant, dormant_sweep, engine, event_wakes, first_screen, hot, plugin, poll_state,
+    sources,
 };
 use crate::App;
 #[cfg(target_arch = "wasm32")]
@@ -76,45 +78,22 @@ pub(crate) fn watch_estimated_bytes(app: &App) -> usize {
     }
 }
 
-pub(in crate::plugin_host::runtime) type SaveRecordCallback =
-    Box<dyn FnOnce(&mut App, &mut Tx, Result<(), String>) + Send>;
-
-/// Writes plugin `id`'s record (its off switch and the files it's trusted for) as the window holds
-/// it, in one durable commit; `then` gets how it went, on this window's thread.
-pub(in crate::plugin_host::runtime) fn save_record(
-    app: &App,
-    id: &str,
-    then: Option<SaveRecordCallback>,
-) {
+/// Writes plugin `id`'s record (its off switch) as the window holds it, in one durable commit.
+pub(in crate::plugin_host::runtime) fn save_record(app: &App, id: &str) {
+    let key = app.plugins.record_key(id).into_owned();
     let record = opencode_storage::PluginRecord {
-        enabled: app.plugins.disabled.contains(id).then_some(false),
-        trusted: app.plugins.trusted.get(id).cloned(),
+        enabled: app.plugins.disabled.contains(key.as_str()).then_some(false),
     };
-    let (deliver, who) = (app.deliverer(), id.to_owned());
-    let line = format!(
-        "{} enabled={} trusted={}",
-        who,
-        record.enabled.is_none(),
-        record
-            .trusted
-            .as_deref()
-            .map_or("none", |h| &h[..h.floor_char_boundary(12)])
-    );
+    let line = format!("{key} enabled={}", record.enabled.is_none());
     eprintln!("plugins: record saving: {line}");
     crate::storage::plugin_record(
-        id,
+        &key,
         record,
         Box::new(move |result| {
-            let result = result.map_err(|e| e.0);
             // Proof runs kill the app around this line: it says the record is on disk.
-            match &result {
+            match result {
                 Ok(()) => eprintln!("plugins: record saved: {line}"),
-                Err(e) => eprintln!("plugins: record not saved: {line}: {e}"),
-            }
-            if let Some(then) = then {
-                deliver(Box::new(move |app: &mut App, tx: &mut Tx| {
-                    then(app, tx, result)
-                }));
+                Err(e) => eprintln!("plugins: record not saved: {line}: {}", e.0),
             }
         }),
     );
@@ -276,7 +255,7 @@ fn loading_plugin_is_quiet(app: &App, id: &str) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_compile_job(id: &str, origin: &Origin, entry: &str) -> CompileJob {
     let folder = lifecycle::plugin_folder(origin, id);
-    let sources = origin.own_scripts(&folder, entry);
+    let sources = super::super::precompile::origin_scripts(id, origin, &folder, entry);
     let prev = app_half::compiled_for(id, origin);
     let embedded = matches!(origin, Origin::Embedded { .. });
     CompileJob {
@@ -294,14 +273,12 @@ fn tag_compile_thread() {
 fn commit_adopted(app: &mut App, adopted: AdoptedPlugin) {
     let AdoptedPlugin {
         found,
-        trust,
         precompiled,
         replaces,
         first,
         record,
     } = adopted;
     let id = found.manifest.id.clone();
-    let caps = CapabilitySet::from_manifest(&found.manifest, found.tier);
     let opts = Arc::new(
         found
             .options
@@ -312,15 +289,14 @@ fn commit_adopted(app: &mut App, adopted: AdoptedPlugin) {
         origin: found.origin,
         tier: found.tier,
         life: Life::Discovered,
-        trust,
         hot: Hot::Idle,
         half: Half::new(
             &id,
             plugin::Kind::Window,
             found.tier,
-            caps,
             opts,
             found.provenance,
+            found.server.map(Arc::from),
         ),
         precompiled,
     };
@@ -343,7 +319,10 @@ fn commit_adopted(app: &mut App, adopted: AdoptedPlugin) {
         app.plugins.dormant.catch_up.remove(&id);
     }
     match (first, record) {
-        (LifeEvent::Load, Some(record)) => dormant::doze(app, i, record, background(&id)),
+        (LifeEvent::Load, Some(record)) => {
+            let bg = id == "updater" && crate::updater::settle_whats_new();
+            dormant::doze(app, i, record, bg);
+        }
         (first, _) => drive(app, i, first),
     }
 }
@@ -362,11 +341,10 @@ impl PluginBootHost for App {
             HostQuery::NoPlugins => crate::flag("--no-plugins"),
             HostQuery::PluginsEager => crate::flag("--plugins-eager"),
             HostQuery::PluginIndex => crate::flag("--plugin-index"),
-            HostQuery::HotEnabled => {
-                crate::flag("--plugin-hot") || (cfg!(debug_assertions) && !crate::headless())
-            }
+            HostQuery::HotEnabled => crate::flag("--plugin-hot") || !crate::headless(),
             HostQuery::Headless => crate::headless(),
             HostQuery::Realtime => crate::realtime(),
+            #[cfg(not(target_arch = "wasm32"))] HostQuery::CanPlanHeadless => headless::can_plan(self),
             HostQuery::Narrow => self.narrow(),
             HostQuery::SettingsOpen => self.settings_open(),
             HostQuery::SwitcherOpen => self.kernel.slots.get(&crate::switcher::SWITCHER).is_open(),
@@ -464,7 +442,7 @@ impl PluginBootHost for App {
                 opencode_storage::is_lazy_plugin_namespace(&opencode_storage::plugin_namespace(id))
             }
             HostQuery::AppHalfRuns(id) => app_half::runs(id),
-            HostQuery::StoreAnswersFor(id) => stores::answers_for(id),
+            HostQuery::StoreAnswersFor(id) => stores::answers_for(&self.plugins.store_key(id)),
             HostQuery::ShowsLaunchers(session) => dormant::shows_launchers(self, session),
             HostQuery::IsSleptQuiet(id) => slept_plugin_is_quiet(self, id),
             #[cfg(target_arch = "wasm32")]
@@ -473,20 +451,11 @@ impl PluginBootHost for App {
             HostQuery::PluginDirMatches { index, dir } => {
                 self.plugins.list[index].origin.dir() == dir
             }
-            HostQuery::IsTrustDeferred {
-                id,
-                tier,
-                dir,
-                hash,
-            } => lifecycle::sync::is_trust_deferred(id, tier, dir, hash),
         }
     }
 
-    fn text(&self, query: TextQuery<'_>) -> Option<&str> {
+    fn text(&self, query: TextQuery) -> Option<&str> {
         match query {
-            TextQuery::TrustedHash { id, mode } => {
-                plugins(self, mode).trusted.get(id).map(String::as_str)
-            }
             TextQuery::ActiveSessionId => self.active_session_id(),
             TextQuery::ActiveNarrowPanelOwner => {
                 crate::panels::tabs::split_panel_key(self.narrow_view()).map(|(p, _)| p)
@@ -546,7 +515,10 @@ impl PluginBootHost for App {
 
     fn plan_first_screen(&self, builtins: &[Found]) -> FirstScreenPlan {
         let first_screen::Plan { full, app_only } = first_screen::plan(self, builtins);
-        FirstScreenPlan { full, app_only }
+        let plan = FirstScreenPlan { full, app_only };
+        #[cfg(not(target_arch = "wasm32"))]
+        let plan = headless::finalize_plan(self, builtins, plan);
+        plan
     }
 
     fn take_dormant_record(&mut self, id: &str, origin: &Origin, tier: Tier) -> Option<Record> {
@@ -582,7 +554,7 @@ impl PluginBootHost for App {
             BootAction::EnsureDormantRead => self.plugins.dormant.ensure_read(),
             BootAction::BootAppHalves(app_only) => first_screen::boot_app_halves(self, app_only),
             BootAction::StartDormantAppHalves => first_screen::start_dormant_app_halves(self),
-            #[cfg(not(target_arch = "wasm32"))] BootAction::PrecompileDormant(id) => super::super::precompile::start(self, id, rune::time::now()),
+            #[cfg(not(target_arch = "wasm32"))] BootAction::PrecompileDormant(id) => headless::precompile_boot_target(self, id),
             BootAction::WakeSettings => {
                 let _ = dormant::wake_settings(self);
             }
@@ -603,10 +575,6 @@ impl PluginBootHost for App {
             }
             BootAction::MarkEngineExplicit => engine::mark_explicit(self),
             BootAction::MarkPollDirty => poll_state::mark_dirty(self),
-            #[cfg(not(target_arch = "wasm32"))]
-            BootAction::OnBrowserPluginChanged => {
-                crate::surfaces::browser::rpc::on_browser_plugin_changed(self);
-            }
             #[cfg(not(target_arch = "wasm32"))]
             BootAction::OnLaterDrained => {
                 poll_state::mark_dirty(self);
@@ -632,10 +600,7 @@ impl PluginBootHost for App {
             BootAction::SaveDormant => dormant::save(self),
             #[cfg(target_arch = "wasm32")]
             BootAction::MergeDormantRecords(parsed) => {
-                self.plugins
-                    .dormant
-                    .records
-                    .step(RecordsEvent::MergeMissing(parsed));
+                self.plugins.dormant.records.merge_missing(parsed);
             }
             BootAction::PrintContribIndex => contrib::print_index(self),
             BootAction::MigratePairingKeepScreenActive(id) => {
@@ -657,7 +622,8 @@ impl PluginBootHost for App {
             }
             BootAction::CommitAdopted(adopted) => commit_adopted(self, *adopted),
             BootAction::LoadStoresForLater(ids) => {
-                stores::load(self, ids, true, |app, tx| core::finish_start_later(app, tx));
+                let keys = ids.into_iter().map(|id| self.plugins.store_key(&id).into_owned()).collect();
+                stores::load(self, keys, true, |app, tx| core::finish_start_later(app, tx));
             }
             BootAction::EnsureEngineReady(tx) => {
                 let _ = engine::ensure_ready(self, Some(tx));
@@ -673,7 +639,7 @@ impl PluginBootHost for App {
     fn run_bool(&mut self, action: BoolAction<'_>) -> bool {
         match action {
             BoolAction::RefreshRecords => {
-                let Some((overrides, trusted)) = crate::storage::plugin_records() else {
+                let Some(overrides) = crate::storage::plugin_records() else {
                     return false;
                 };
                 self.plugins.disabled = overrides
@@ -681,7 +647,6 @@ impl PluginBootHost for App {
                     .filter(|(_, on)| !on)
                     .map(|(id, _)| id)
                     .collect();
-                self.plugins.trusted = trusted;
                 self.plugins.records_known = true;
                 true
             }
@@ -699,7 +664,7 @@ impl PluginBootHost for App {
             FolderScan::Initial => {
                 let p = plugins(self, ReadMode::Untracked);
                 let (hooks, filter) = (self.compile_hooks(), (!crate::headless() && p.records_known).then(|| FolderScanFilter {
-                    channel: services::app::channel(), disabled: p.disabled.clone(), trusted: p.trusted.clone(),
+                    channel: services::app::channel(), disabled: p.disabled.clone(),
                     existing: p.list.iter().map(|e| (e.manifest.id.clone(), e.tier)).collect(),
                 }));
                 tasks::run(move || {

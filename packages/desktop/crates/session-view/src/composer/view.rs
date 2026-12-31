@@ -1,10 +1,12 @@
+mod build;
+
 use std::borrow::Cow;
 
 use rune::{Color, El, TextEdit, TextStyle, Transition, col, el, icon, row};
 use rune_theme_opencode::icons as ic;
 
 use super::{
-    COMPOSER_MAX_H, ComposerHost, RADIUS, SHELL_PROMPT, attachments, composer_fill, field_menu,
+    COMPOSER_MAX_H, ComposerHost, RADIUS, attachments, composer_fill, field_menu, pills,
     ready, record_send_click, stop_from_click, stop_glyph_swap, stopping, submit_button,
     submit_ink,
 };
@@ -50,6 +52,9 @@ fn apply_card_surface_in(
 ) -> El {
     if has_face && face_bare {
         return box_el;
+    }
+    if opencode_ui::glass::is_active() {
+        return opencode_ui::glass::apply(box_el, opencode_ui::glass::GlassTier::Composer).clip_soft(0.0);
     }
     let underlay = if border_underlay {
         box_el.box_shadow(Pal::ring_out(p.bg_base))
@@ -107,6 +112,12 @@ struct ComposerBoxSpec<'a> {
     held: Option<f32>,
 }
 
+fn attach_flight(node: El, flight: &str, key: String, crop: bool) -> El {
+    let node = if crop { node.matched(key).matched_crop() } else { node.matched(key) };
+    let node = if flight.starts_with("focus-composer-flight:") { node } else { node.matched_in_place() };
+    node.matched_motion(opencode_ui::roll::SLIDE)
+}
+
 #[inline(never)]
 fn composer_box_shell(p: &Pal, spec: ComposerBoxSpec<'_>) -> El {
     let key = if spec.scope.is_empty() {
@@ -121,6 +132,7 @@ fn composer_box_shell(p: &Pal, spec: ComposerBoxSpec<'_>) -> El {
         .label_static(opencode_i18n::t!("ui.promptInput.label"))
         .w_full()
         .max_w(crate::style::dock_w())
+        .shrink()
         .min_h(if spec.docked && spec.shell {
             spec.min_editor_h
         } else {
@@ -136,11 +148,7 @@ fn composer_box_shell(p: &Pal, spec: ComposerBoxSpec<'_>) -> El {
         spec.border_underlay,
     );
     let box_el = match spec.flight {
-        Some(f) => box_el
-            .matched(f.to_owned())
-            .matched_crop()
-            .matched_in_place()
-            .matched_motion(opencode_ui::roll::SLIDE),
+        Some(f) => attach_flight(box_el, f, f.to_owned(), true),
         None => box_el,
     };
     match spec.held {
@@ -156,6 +164,7 @@ fn prompt_viewport_face(fade: bool, held: bool) -> El {
     let vp = col()
         .w_full()
         .shrink()
+        .min_h(0.0)
         .scroll_fade(rune::ScrollFade::feather(16.0).end_only())
         .scroll_margin(16.0);
     let vp = if fade {
@@ -189,15 +198,13 @@ fn prompt_field_face(p: &Pal, spec: PromptFieldSpec<'_>) -> El {
         .label_static(opencode_i18n::t!("ui.promptInput.label"))
         .landmark_entry();
     if spec.assistive {
-        if !spec.shell {
+        if !spec.shell && let Some(listbox) = spec.active_popup {
             prompt = prompt
                 .role("combobox")
                 .has_popup(rune::HasPopup::Listbox)
                 .auto_complete(rune::AutoComplete::List)
-                .expanded(spec.active_popup.is_some());
-            if let Some(listbox) = spec.active_popup {
-                prompt = prompt.controls(listbox);
-            }
+                .expanded(true)
+                .controls(listbox);
         }
         if let Some(active) = spec.active_option {
             prompt = prompt.active_descendant(active);
@@ -222,7 +229,7 @@ fn prompt_field_face(p: &Pal, spec: PromptFieldSpec<'_>) -> El {
         // scroll slack and `follow_edge` while a paste, dictation, or send transition settles.
         .animate_edit_layout()
         .placeholder(spec.placeholder.0, spec.placeholder.1)
-        .caret(p.text, p.selection)
+        .selection_color(p.selection)
         .selection_style(p.field_selection)
         .spellcheck(spec.spellcheck)
         .enter_key_hint(prompt_enter_key_hint())
@@ -244,7 +251,7 @@ fn prompt_pad_frame(
             .max_w(320.0)
             .px(4.0)
             .radius(4.0)
-            .fill(composer_fill(p).alpha(0.92))
+            .fill(if opencode_ui::glass::is_active() { composer_fill(p) } else { composer_fill(p).alpha(0.92) })
             .child(
                 rune::text(gt)
                     .font(TextStyle::new(12.0, 440.0).lh(18.0))
@@ -295,6 +302,7 @@ fn editor_frame(
         .transition(transition)
         .w_full()
         .shrink()
+        .min_h(0.0)
         .children(editor_anchor)
         .child(scrolled);
     // Only call `.grow(1.0)` while height is held (matching `prompt_viewport_face`): `El::grow(0.0)`
@@ -302,11 +310,7 @@ fn editor_frame(
     // stops propagating through `Overflow::Scroll`.
     let editor = if held { editor.grow(1.0) } else { editor };
     match flight.filter(|_| flight_dest) {
-        Some(f) => editor
-            .matched(format!("{f}/editor"))
-            .matched_crop()
-            .matched_in_place()
-            .matched_motion(opencode_ui::roll::SLIDE),
+        Some(f) => attach_flight(editor, f, format!("{f}/editor"), true),
         None => editor,
     }
 }
@@ -322,10 +326,7 @@ fn toolbar_frame(
     let slot = submit.map(|b| {
         let s = el().key("submit-slot").size(28.0, 28.0).child(b);
         match flight {
-            Some(f) => s
-                .matched(format!("{f}/submit"))
-                .matched_in_place()
-                .matched_motion(opencode_ui::roll::SLIDE),
+            Some(f) => attach_flight(s, f, format!("{f}/submit"), false),
             None => s,
         }
     });
@@ -338,11 +339,7 @@ fn toolbar_frame(
             .children(trailing_items)
             .children(slot);
         match flight {
-            Some(f) => cluster
-                .matched(format!("{f}/trailing"))
-                .matched_crop()
-                .matched_in_place()
-                .matched_motion(opencode_ui::roll::SLIDE),
+            Some(f) => attach_flight(cluster, f, format!("{f}/trailing"), true),
             None => cluster,
         }
     });
@@ -360,11 +357,7 @@ fn toolbar_frame(
         // swaps land at once.
         .children(trailing);
     match flight {
-        Some(f) => bar
-            .matched(format!("{f}/toolbar"))
-            .matched_crop()
-            .matched_in_place()
-            .matched_motion(opencode_ui::roll::SLIDE),
+        Some(f) => attach_flight(bar, f, format!("{f}/toolbar"), true),
         None => bar,
     }
 }
@@ -372,16 +365,22 @@ fn toolbar_frame(
 #[inline(never)]
 fn finish_composer_box(
     box_el: El,
-    secret: Option<El>,
     chips: Option<El>,
     preview: Option<El>,
     editor: El,
     toolbar: Option<El>,
 ) -> El {
+    // Pointer-only hover group so hovering the composer reveals the default effort button
+    // instantly with zero view commits while prompt keyboard focus keeps it hidden
+    // (`editor.css:87`).
+    let box_el = if toolbar.is_some() {
+        box_el.hover_group_pointer()
+    } else {
+        box_el
+    };
     box_el
         .preserve_focus_on_press(true)
         .press_on_down()
-        .children(secret)
         // Keep a zero-height slot even when empty. Its clip opens on the same
         // layout spring that moves the editor below ComposerAttachments
         // (packages/app/src/composer/editor/editor.tsx), including on reversal.
@@ -447,114 +446,9 @@ struct PromptPadPrep<'a> {
     spellcheck: bool,
 }
 
+#[inline]
 fn prep_prompt_pad<'a, S: ComposerHost>(s: &'a S, p: &Pal, scope: &str) -> PromptPadPrep<'a> {
-    let shell = s.composer_shell_mode();
-    let prompt_font = if shell { SHELL_PROMPT } else { crate::style::bubble_font(p.dark) };
-    let min_editor_h = editor_min_h(prompt_font);
-    let edit = s.composer_edit();
-    let fade = s.composer_held_height().is_some() || prompt_multiline(edit, scope, min_editor_h);
-    let empty = edit.text.is_empty();
-    let ghost = (!edit.is_composing() && !shell).then(|| s.composer_ghost_text()).flatten();
-    let ghost_color = |kind: &str| if kind == "status" { p.muted } else { p.faint };
-    let placeholder = match ghost {
-        Some((gt, kind)) if empty => (gt.to_owned(), ghost_color(kind)),
-        _ if empty => (s.composer_placeholder(), p.faint),
-        _ => (String::new(), p.faint),
-    };
-    let assistive = s.assistive();
-    let active_popup = (assistive && !shell).then(|| s.composer_active_popup()).flatten();
-    let active_option = assistive.then(|| s.composer_active_option()).flatten();
-    let substitutions = (!shell).then(rune::spell::system_substitution_prefs).unwrap_or_default();
-    PromptPadPrep {
-        edit,
-        prompt_font,
-        min_editor_h,
-        shell,
-        fade,
-        empty,
-        ghost,
-        placeholder,
-        assistive,
-        active_popup,
-        active_option,
-        smart_period: substitutions.smart_period,
-        text_replacement: substitutions.text_replacement,
-        spellcheck: s.composer_spellcheck() && !shell,
-    }
-}
-
-fn prompt_pad_version<S: ComposerHost>(s: &S, p: &Pal, prep: &PromptPadPrep<'_>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
-    let edit = prep.edit;
-    let plain = edit.is_plain();
-    (
-        (
-            edit.model_id(),
-            edit.content_revision(),
-            edit.text_fingerprint(),
-        ),
-        (
-            edit.anchor,
-            edit.focus,
-            std::mem::discriminant(&edit.affinity),
-            edit.focused,
-            edit.is_secure(),
-            edit.is_revealed(),
-            edit.is_single_line(),
-            edit.line_home_end(),
-            edit.is_rich(),
-            plain,
-        ),
-        (
-            edit.return_inserts_newline(),
-            edit.forced_dir(),
-            edit.is_byte_order(),
-            edit.substitutions(),
-            edit.quote_style(),
-        ),
-        (
-            edit.marks(),
-            edit.soft_breaks(),
-            edit.blocks().len(),
-            edit.concealed(),
-            edit.replacements(),
-        ),
-    )
-        .hash(&mut h);
-    // Pending `typing` style is private and only arms at a collapsed caret; `is_plain()` covers
-    // the empty-marks transition from `Inherited`, and `active_marks()` covers the armed marks.
-    if !plain && edit.anchor == edit.focus {
-        edit.active_marks().hash(&mut h);
-    }
-    let mut sec = 0usize;
-    for (a, f, af) in edit.secondary_carets() {
-        (a, f, std::mem::discriminant(&af)).hash(&mut h);
-        sec += 1;
-    }
-    let composing = edit.is_composing();
-    (sec, composing).hash(&mut h);
-    if composing {
-        (edit.preedit(), edit.preedit_target(), edit.preedit_clauses()).hash(&mut h);
-    }
-    let inline = s.composer_attachments();
-    inline.len().hash(&mut h);
-    for f in inline {
-        (&f.mime, &f.name, &f.media, f.bytes.as_ptr().addr(), f.bytes.len()).hash(&mut h);
-    }
-    let paths = s.composer_path_attachments();
-    paths.len().hash(&mut h);
-    for f in paths {
-        (&f.mime, &f.name, &f.path).hash(&mut h);
-    }
-    (
-        (p.theme, p.generation, p.dark, p.forced, p.readable, opencode_ui::readability::stamp()),
-        (opencode_ui::style::touch_controls(), opencode_ui::keymap::overrides::version(), opencode_i18n::locale().id()),
-        (prep.shell, prep.fade, prep.empty, prep.assistive, prep.spellcheck, prep.smart_period, prep.text_replacement),
-        (prep.ghost, &prep.placeholder.0, prep.active_popup, prep.active_option.as_deref()),
-    )
-        .hash(&mut h);
-    h.finish()
+    build::prep_prompt_pad_inner(s, p, scope)
 }
 
 fn finish_prompt_pad<S: ComposerHost>(s: &S, p: &Pal, prep: PromptPadPrep<'_>) -> El {
@@ -586,13 +480,42 @@ fn finish_prompt_pad<S: ComposerHost>(s: &S, p: &Pal, prep: PromptPadPrep<'_>) -
     .on_input_change(S::composer_on_change)
     .on_input_selection(S::composer_on_selection)
     .on_input_key(S::composer_on_key)
+    .on_input_copy(pills::copy::<S>)
     .on_input_paste(attachments::paste::<S>)
     .on_submit(|s: &mut S, tx: &mut rune::Tx| {
         if !tx.key_repeat() {
             s.composer_send(tx);
         }
     });
+    let prompt = catalog_pills(s, p, prep.edit, prompt);
     prompt_pad_frame(p, prompt, prep.fade, prep.ghost, prep.empty)
+}
+
+fn catalog_pills<S: ComposerHost>(s: &S, p: &Pal, edit: &TextEdit, mut prompt: El) -> El {
+    use opencode_kit::mention::CatalogRef;
+    if !edit.pills().any(|(_, id)| id.starts_with("catalog:")) {
+        return prompt;
+    }
+    let mut images = Vec::new();
+    let mut helps = Vec::new();
+    for (start, end, id) in edit.display_pills() {
+        let Some(target) = CatalogRef::from_key(id) else { continue };
+        helps.push(rune::TextHelp::new(start as usize..end as usize, target.expansion()).side(rune::Side::Top));
+        if let CatalogRef::Project { directory, .. } = target
+            && let Some(image) = s.mention_project_image(&directory, p.dark)
+        {
+            images.push((id.to_owned(), image));
+        }
+    }
+    if !images.is_empty() {
+        prompt = prompt.pill_image(move |key| images.iter().find(|(id, _)| id == key).map(|(_, image)| image.clone()));
+    }
+    // Rune's text_helps builder accepts only static text. Attach ranges to the
+    // field's displayed text after its pills are shaped; keep editing hit targets intact.
+    if let Some(spec) = &mut prompt.text {
+        spec.cold.helps.extend(helps);
+    }
+    prompt
 }
 
 fn build_prompt_pad<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
@@ -658,11 +581,14 @@ pub fn composer_with_region<S: ComposerHost, P: std::ops::Deref<Target = Pal>>(
                 .retained(region, move |s: &S, cx: &mut rune::Cx<S>| {
                     let p = sync_pal(s, cx);
                     let prep = prep_prompt_pad(s, &p, "");
-                    if prep.edit.is_secure() || !prep.edit.blocks().is_empty() {
+                    if prep.edit.is_secure()
+                        || (!prep.edit.is_plain()
+                            && prep.edit.blocks().iter().any(|b| *b != rune::Block::Paragraph))
+                    {
                         return finish_prompt_pad(s, &p, prep);
                     }
-                    let ver = prompt_pad_version(s, &p, &prep);
-                    rune::region_with("editor-pad-inner", ver, || finish_prompt_pad(s, &p, prep))
+                    let ver = build::prompt_pad_version(&p, &prep, s.composer_attachments(), s.composer_path_attachments());
+                    rune::region_with("editor-pad", ver, || finish_prompt_pad(s, &p, prep))
                 })
         },
         move |s, p, scope, shell| match submit_region {
@@ -685,6 +611,86 @@ pub fn composer_in<S: ComposerHost>(s: &S, p: &Pal, scope: &str) -> El {
     composer_build(s, p, scope, None, build_prompt_pad, build_submit_button)
 }
 
+/// A second composer in the same window. It owns its draft and toolbar, but uses
+/// the same field, scroll, submit control and card as the routed conversation.
+pub struct Embedded<'a, S> {
+    pub edit: &'a rune::TextEdit,
+    pub access: for<'b> fn(&'b mut S, &str) -> Option<&'b mut rune::TextEdit>,
+    pub submit: fn(&mut S, &str, bool, &mut rune::Tx),
+    pub busy: bool,
+    pub submitting: bool,
+    pub placeholder: String,
+    pub toolbar: Vec<El>,
+}
+
+pub fn embedded<S: ComposerHost>(s: &S, p: &Pal, scope: &str, input: Embedded<'_, S>) -> El {
+    let edit = input.edit;
+    let access = input.access;
+    let submit = input.submit;
+    let font = crate::style::bubble_font(p.dark);
+    let min_editor_h = editor_min_h(font);
+    let multiline = prompt_multiline(edit, scope, min_editor_h);
+    let id = scope.to_owned();
+    let target = id.clone();
+    let prompt = prompt_field_face(
+        p,
+        PromptFieldSpec {
+            edit,
+            prompt_font: font,
+            min_editor_h,
+            shell: false,
+            assistive: true,
+            active_popup: None,
+            active_option: None,
+            placeholder: (input.placeholder, p.faint),
+            spellcheck: s.composer_spellcheck(),
+        },
+    )
+    .key(format!("prompt-{scope}"))
+    .field_menu(field_menu::build::<S>, field_menu::pick::<S>)
+    .on_edit_opt(move |s: &mut S| access(s, &id))
+    .on_submit(move |s: &mut S, tx: &mut rune::Tx| {
+        if !tx.key_repeat() {
+            submit(s, &target, false, tx);
+        }
+    });
+    let pad = prompt_pad_frame(p, prompt, multiline, None, edit.text.is_empty());
+    let scrolled = crate::scroller::scroller(format!("editor-scroll-{scope}"))
+        .bar(crate::scroller::Bar::Styled(crate::scroller::native_bar(p)))
+        .build::<S>(p, prompt_viewport_face(multiline, false), pad);
+    let face_tr = s.composer_face_transition();
+    let editor = editor_frame(face_tr, false, None, false, min_editor_h, scrolled);
+    let ready = !edit.text.trim().is_empty();
+    let stop = input.busy && !ready;
+    let live = (ready || stop) && !input.submitting;
+    let b = submit_button_face(p, stop, false, live);
+    let submit_el = if live {
+        let id = scope.to_owned();
+        b.on_press(move |s: &mut S, tx: &mut rune::Tx| submit(s, &id, stop, tx))
+    } else {
+        b
+    };
+    let toolbar = Some(toolbar_frame(face_tr, None, input.toolbar, Vec::new(), Some(submit_el)));
+    let box_el = composer_box_shell(
+        p,
+        ComposerBoxSpec {
+            scope,
+            docked: false,
+            shell: false,
+            min_editor_h,
+            has_face: false,
+            face_bare: s.composer_face_bare(),
+            border_underlay: s.composer_border_underlay(),
+            flight: None,
+            held: None,
+        },
+    );
+    let key = format!("prompt-{scope}");
+    finish_composer_box(box_el, None, None, editor, toolbar)
+        .on_press(move |_: &mut S, tx: &mut rune::Tx| tx.focus(key.clone(), false))
+}
+
+#[inline]
 fn composer_build<S: ComposerHost>(
     s: &S,
     p: &Pal,
@@ -693,80 +699,15 @@ fn composer_build<S: ComposerHost>(
     make_pad: impl FnOnce(&S, &Pal, &str) -> El,
     make_submit: impl FnOnce(&S, &Pal, &str, bool) -> El,
 ) -> El {
-    let docked = s.composer_docked_actions() && scope.is_empty();
-    let shell = s.composer_shell_mode();
-    let prompt_font = if shell {
-        SHELL_PROMPT
-    } else {
-        crate::style::bubble_font(p.dark)
+    let mut make_pad = Some(make_pad);
+    let mut make_submit = Some(make_submit);
+    let mut pad_fn = |p: &Pal, scope: &str| match make_pad.take() {
+        Some(f) => f(s, p, scope),
+        None => col(),
     };
-    let min_editor_h = editor_min_h(prompt_font);
-    let busy = s.composer_busy();
-    let face = s.composer_face(p);
-    let flight = (scope.is_empty() && opencode_i18n::direction() != opencode_i18n::Direction::Rtl)
-        .then(|| s.composer_flight_key())
-        .flatten();
-    let flight_dest = s.composer_flight_destination();
-    let held = s.composer_held_height();
-    let box_el = composer_box_shell(
-        p,
-        ComposerBoxSpec {
-            scope,
-            docked,
-            shell,
-            min_editor_h,
-            has_face: face.is_some(),
-            face_bare: s.composer_face_bare(),
-            border_underlay: s.composer_border_underlay(),
-            flight: flight.as_deref(),
-            held,
-        },
-    )
-    .on_hover_change(|s: &mut S, inside, _: &mut rune::Tx| {
-        s.composer_set_hovered(inside);
-    });
-    match face {
-        Some(face) => box_el.children(face),
-        None => {
-            let multiline = prompt_multiline(s.composer_edit(), scope, min_editor_h);
-            if let Some(cell) = multiline_fade {
-                cell.set(multiline);
-            }
-            let fade = held.is_some() || multiline;
-            let pad = make_pad(s, p, scope);
-            let scrolled = crate::scroller::scroller("editor-scroll")
-                .bar(crate::scroller::Bar::Styled(crate::scroller::native_bar(p)))
-                .build::<S>(p, prompt_viewport_face(fade, held.is_some()), pad);
-            let face_tr = s.composer_face_transition();
-            let editor = editor_frame(
-                face_tr,
-                held.is_some(),
-                flight.as_deref(),
-                flight_dest,
-                min_editor_h,
-                scrolled,
-            );
-            let toolbar = (!docked || !shell).then(|| {
-                // `trailing` hands its resolved model/agent meta to `items` through a one-shot
-                // thread-local, so it must run first within this build.
-                let trailing_items = s.composer_toolbar_trailing(p, scope);
-                let items = s.composer_toolbar_items(p, scope, busy && ready(s));
-                let submit = (!docked).then(|| make_submit(s, p, scope, shell));
-                toolbar_frame(face_tr, flight.as_deref(), items, trailing_items, submit)
-            });
-            let secret = (!shell).then(|| s.composer_secret_editor(p)).flatten();
-            let chips = (!shell).then(|| attachments::chips(s, p)).flatten();
-            finish_composer_box(box_el, secret, chips, s.composer_before_editor(p), editor, toolbar).on_press(
-                |s: &mut S, tx: &mut rune::Tx| {
-                    if !s.composer_edit().focused {
-                        let end = s.composer_edit().text.len();
-                        let e = s.composer_edit_mut();
-                        e.set_selection(end, end);
-                        e.focused = true;
-                    }
-                    tx.focus("prompt", false);
-                },
-            )
-        }
-    }
+    let mut submit_fn = |p: &Pal, scope: &str, shell: bool| match make_submit.take() {
+        Some(f) => f(s, p, scope, shell),
+        None => col(),
+    };
+    build::composer_build_inner(s, p, scope, multiline_fade, &mut pad_fn, &mut submit_fn)
 }

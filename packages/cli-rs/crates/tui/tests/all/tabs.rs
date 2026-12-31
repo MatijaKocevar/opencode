@@ -167,6 +167,27 @@ fn deleting_the_open_tab_selects_another_without_a_toast() {
 }
 
 #[test]
+fn side_thread_shares_main_tab_and_deletion_keeps_it_open() {
+    let h = mount(100, json!({ "animations": false }));
+    let side = serde_json::from_value(support::test_session("ses_b", "Side question")).unwrap();
+    h.tui.data.remember_side(SessionID::from("ses_a"), side);
+    h.tui.navigate(support::session_route("ses_b"));
+    h.wait_tabs(&["ses_a"], Some("ses_b"));
+    assert_eq!(h.tui.tabs.current(&h.tui).as_deref(), Some("ses_a"));
+    h.tui.navigate(support::session_route("ses_a"));
+    h.memory.emit(&json!({
+        "id": "evt_side_del", "created": 3, "type": "session.deleted",
+        "durable": { "aggregateID": "ses_b", "seq": 1, "version": 1 },
+        "location": { "directory": "/project" },
+        "data": { "sessionID": "ses_b" },
+    }));
+    assert!(h.app.wait_until(WAIT, || h.tui.data.read(|s| s.is_missing("ses_b"))));
+    h.app.render();
+    assert_eq!(h.ids(), ["ses_a"]);
+    assert_eq!(*h.tui.route(), support::session_route("ses_a"));
+}
+
+#[test]
 fn clear_closes_the_tab_and_goes_home() {
     let h = mount(100, json!({ "animations": false }));
     h.open("ses_b");
@@ -887,7 +908,8 @@ fn vertical_rail_scrolls_only_on_overflow() {
     }
 }
 
-/// The in-memory server, which holds the session list (`--continue`'s read) until [`Held::release`].
+/// The in-memory server, which holds `--continue`'s session list (root sessions only) until [`Held::release`]. A tab's
+/// family read lists the same path and goes through: holding it too would let it take the one permit first.
 struct Held {
     memory: Memory,
     gate: Arc<tokio::sync::Semaphore>,
@@ -901,7 +923,8 @@ impl Held {
 
 impl Transport for Held {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
-        let held = request.url.path() == "/api/session";
+        let held = request.url.path() == "/api/session"
+            && request.url.query().is_some_and(|query| query.split('&').any(|pair| pair == "parentID=null"));
         Box::pin(async move {
             if held {
                 self.gate.acquire().await.map_err(|error| error.to_string())?.forget();

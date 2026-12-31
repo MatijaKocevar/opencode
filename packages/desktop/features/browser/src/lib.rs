@@ -1,15 +1,15 @@
 //! The window's embedded Chromium 156 browser (`browser_pane::BrowserHost`): its pages, the
 //! session each belongs to, the engine's background download, the DevTools calls in flight, and
-//! the `experimental.browser` RPC driver.
+//! the `browse` relay bridge and per-server remote tunnel proxy.
 //!
 //! On `wasm32`, no CEF sidecar engine exists (`EngineStatus::Unsupported`), so `browser-pane` is
-//! omitted and only the cross-target host boundary, link routing, and empty persistence module
-//! are compiled.
+//! omitted and only the cross-target host boundary and link routing are compiled.
 
 #![forbid(unsafe_code)]
 
 pub mod host;
 pub mod links;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod persist;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod activity;
@@ -17,6 +17,8 @@ pub mod activity;
 pub mod app_icons;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod browse;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comment;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,6 +29,8 @@ pub mod context_menu;
 pub mod cookie_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod cookie_migration;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod diag_log;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod extensions;
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,7 +50,7 @@ pub mod prompts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod residency;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod rpc;
+pub mod tunnel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod view;
 
@@ -222,6 +226,8 @@ mod state {
         pub proxy_wake_tried: FxHashMap<u64, String>,
         /// Saved tab ID -> rekeyed runtime tab ID while Stage B lazy favicons hydrate.
         pub restored_id_map: FxHashMap<u64, u64>,
+        /// Window ID registered with the process-wide `browse` relay hub (`0` before setup).
+        pub browse_window_id: u64,
     }
 }
 

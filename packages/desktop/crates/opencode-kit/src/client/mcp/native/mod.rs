@@ -7,6 +7,7 @@
 mod dial;
 mod io;
 mod machines;
+pub(super) mod raw;
 mod retire;
 
 use std::collections::VecDeque;
@@ -204,6 +205,10 @@ fn dial_once(ctx: ConnContext) {
         ConnectOutcome::Unsupported => {
             let (retry, keep_delay) = (ctx.options.unsupported_retry, ctx.delay);
             schedule_backoff(ctx, retry, true, keep_delay);
+        }
+        ConnectOutcome::LocationNotFound => {
+            lock(&ctx.shared.state).conn = Conn::Closed;
+            (ctx.waker)();
         }
         ConnectOutcome::Failed => schedule_retry(ctx),
     }

@@ -27,9 +27,18 @@ fn is_deferred_untracked(host: &dyn PluginBootHost, id: &str) -> bool {
     host.boot(ReadMode::Untracked).later().iter().any(|f| f.manifest.id == id)
 }
 
+#[inline]
 fn adopt_later_where(
     host: &mut dyn PluginBootHost,
     pred: impl Fn(&dyn PluginBootHost, &Found) -> bool,
+) -> bool {
+    adopt_later_where_dyn(host, &pred)
+}
+
+#[inline(never)]
+fn adopt_later_where_dyn(
+    host: &mut dyn PluginBootHost,
+    pred: &dyn Fn(&dyn PluginBootHost, &Found) -> bool,
 ) -> bool {
     let has_match = {
         let ro: &dyn PluginBootHost = &*host;
@@ -84,7 +93,7 @@ pub fn adopt_later_signal(host: &mut dyn PluginBootHost, signal: &str) -> bool {
 }
 
 /// Ensures plugin `id` is running now when it is an eligible dormant or deferred plugin (never
-/// overriding user disable, trust refusal, or `--no-plugins`). Returns `true` if `id` is running.
+/// overriding user disable, refusal, or `--no-plugins`). Returns `true` if `id` is running.
 pub fn ensure_plugin_running(host: &mut dyn PluginBootHost, id: &str) -> bool {
     if host.plugin_entry(id, ReadMode::Tracked).is_some_and(|e| e.running) {
         return true;
@@ -125,7 +134,7 @@ pub fn ensure_plugin_running(host: &mut dyn PluginBootHost, id: &str) -> bool {
     entry.running
 }
 
-/// Adopts queued plugin `id` from `later` immediately when its enabled/trust records are known.
+/// Adopts queued plugin `id` from `later` immediately when its enabled records are known.
 pub fn adopt_later_id(host: &mut dyn PluginBootHost, id: &str) -> bool {
     adopt_later_where(host, |_, f| f.manifest.id == id)
 }
@@ -160,7 +169,7 @@ pub fn has_more_mobile_views(host: &dyn PluginBootHost) -> bool {
         return true;
     }
     host.boot(ReadMode::Untracked).later().iter().any(|f| {
-        !host.query(HostQuery::IsDisabled { id: &f.manifest.id, mode: ReadMode::Untracked })
+        (f.tier == Tier::Bundled || !host.query(HostQuery::IsDisabled { id: &f.manifest.id, mode: ReadMode::Untracked }))
             && f.error.is_none()
             && (f.tier != Tier::Bundled || MOBILE_MORE_BUILTINS.contains(&f.manifest.id.as_str()))
     })

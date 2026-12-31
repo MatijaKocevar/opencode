@@ -1,19 +1,26 @@
 //! In-flight `/command` and `!shell` draft snapshots (`PendingExec`) and failure-restore logic.
+//!
+//! [`PendingExec`] and non-command draft promotion ([`App::promote_draft_only`]) remain eager in
+//! `main.wasm`. Matched-`PendingExec` promotion, confirmation, and failure-restore logic execute
+//! behind `#[rune::split("add_menu")]` via [`super::split`].
+
+#![deny(unsafe_code)]
 
 use session_view::composer::mode::{Event, Mode};
 
 use crate::{App, Route};
 
-use super::ADD_MENU;
+use super::{ADD_MENU, split};
 
 /// In-flight `/command` or `!shell` submission held until the server confirms (`PromptAccepted`)
-/// or refuses (`SendFailed`), so submitted inline attachments never leak into subsequent prompts
+/// or refuses (`SendFailed`), so submitted attachments never leak into subsequent prompts
 /// and auth/network failures restore draft text, shell mode, and attachments cleanly.
 pub(super) struct PendingExec {
     pub(super) server: opencode_kit::servers::ServerKey,
     pub(super) target: String,
     pub(super) draft: crate::prompt_history::Entry,
     pub(super) files: Vec<opencode_kit::model::Attachment>,
+    pub(super) paths: Vec<opencode_kit::prompt::PathAttachment>,
     pub(super) shell: bool,
 }
 
@@ -48,6 +55,25 @@ impl App {
         directory: &str,
         tx: &mut rune::Tx,
     ) -> bool {
+        split::promote_created(self, req_id, session, directory, tx)
+    }
+
+    pub(super) fn promote_draft_only(&mut self, session: &str, directory: &str, tx: &mut rune::Tx) {
+        if let Some(draft) = self.promote_draft(session, directory, tx) {
+            self.promote_draft_composer(&draft, session);
+            self.composer_ext.pickers.promote_draft(&draft, session);
+            crate::pickers::saved::save(self, &draft);
+            crate::pickers::saved::save(self, session);
+        }
+    }
+
+    pub(super) fn promote_created_impl(
+        &mut self,
+        req_id: Option<&str>,
+        session: &str,
+        directory: &str,
+        tx: &mut rune::Tx,
+    ) -> bool {
         let active = crate::servers::runtime::active(self).clone();
         let matched = req_id.and_then(|req| {
             self.kernel.slots.try_untracked(&ADD_MENU).and_then(|slot| {
@@ -58,12 +84,7 @@ impl App {
             })
         });
         let Some((pos, draft)) = matched else {
-            if let Some(draft) = self.promote_draft(session, directory, tx) {
-                self.promote_draft_composer(&draft, session);
-                self.composer_ext.pickers.promote_draft(&draft, session);
-                crate::pickers::saved::save(self, &draft);
-                crate::pickers::saved::save(self, session);
-            }
+            self.promote_draft_only(session, directory, tx);
             return true;
         };
         if !draft.starts_with("draft_") {
@@ -86,12 +107,16 @@ impl App {
                 .get(&crate::restore::RESTORE)
                 .shown_server()
                 .is_none_or(|sv| crate::servers::runtime::same_peer_key(sv, &active));
-        self.tabs[idx] = crate::tabs::Tab::session_on(session, active, "", directory);
+        let next = crate::tabs::Tab::session_on(session, active, "", directory);
+        let to = next.uid();
+        self.tabs[idx] = next;
+        crate::tabs::sections::rekey(self, &draft, &to);
         if was_shown {
             crate::view::sidebar::rows::start_at_top(self, tx);
         }
         self.promote_draft_blobs(&draft, session);
         self.forget_draft_history(&draft);
+        crate::view::forget_editor_scroll(self, &draft);
         self.save_tabs();
         self.promote_draft_composer(&draft, session);
         self.composer_ext.pickers.promote_draft(&draft, session);
@@ -132,15 +157,28 @@ impl App {
     /// Server confirmed an in-flight `/command` or `!shell` request: settle and drop its
     /// [`PendingExec`] snapshot without touching any newly staged composer files or blobs.
     pub(crate) fn confirm_pending_exec(&mut self, id: &str) -> bool {
+        split::confirm_pending_exec(self, id)
+    }
+
+    pub(super) fn confirm_pending_exec_impl(&mut self, id: &str) -> bool {
         self.take_pending_exec(id).is_some()
     }
 
     /// Server refused or failed an in-flight `/command` or `!shell` request: restore draft text,
-    /// shell mode, and inline attachments ONLY to the owning draft when it is still empty of
-    /// conflicting content (leaving untouched path attachments, context, and quote chips that
-    /// `/command` and `!shell` never consumed); if the user has already started a new draft, leave
+    /// shell mode, and attachments ONLY to the owning draft when it is still empty of
+    /// conflicting content (leaving untouched context and quote chips that `/command` and `!shell`
+    /// never consumed, plus attachments for `!shell`); if the user has already started a new draft, leave
     /// it untouched and keep the failed entry in prompt recall history so it remains accessible.
     pub(crate) fn fail_pending_exec_in(
+        &mut self,
+        session: &str,
+        id: &str,
+        error: &opencode_kit::wire_error::WireError,
+    ) -> bool {
+        split::fail_pending_exec_in(self, session, id, error)
+    }
+
+    pub(super) fn fail_pending_exec_in_impl(
         &mut self,
         session: &str,
         id: &str,
@@ -203,11 +241,12 @@ impl App {
         };
         let mut restored = false;
         if shown_key_matches && shown_srv_matches {
-            // `send_command` leaves path attachments, context, and quotes waiting in the composer;
-            // `submit_shell` also leaves inline files untouched. Only block restore on slots that
+            // `send_command` leaves context and quotes waiting in the composer; `submit_shell`
+            // also leaves inline and path attachments untouched. Only block restore on slots that
             // this submission cleared.
             let files_ok = exec.shell
                 || (self.composer_ext.attach.files.is_empty()
+                    && self.composer_ext.attach.paths.is_empty()
                     && !self.kernel.slots.get(&crate::restore::RESTORE).has_any_draft_blobs(&exec.target));
             let composer_empty = self.composer.text.is_empty()
                 && files_ok
@@ -221,6 +260,9 @@ impl App {
                 exec.draft.put(&mut self.composer, caret);
                 for file in exec.files {
                     self.composer_ext.attach.add(file);
+                }
+                for path in exec.paths {
+                    self.composer_ext.attach.add_path(path);
                 }
                 restored = true;
             }
@@ -246,7 +288,7 @@ impl App {
                         }
                     };
                     let files_ok = exec.shell
-                        || (r.parked.get(&exec.target).is_none_or(|p| p.files.is_empty())
+                        || (r.parked.get(&exec.target).is_none_or(|p| p.files.is_empty() && p.paths.is_empty())
                             && !r.has_any_draft_blobs(&exec.target));
                     owner_ok
                         && r.drafts.get(&exec.target).is_none_or(crate::restore::DraftText::is_empty)
@@ -279,6 +321,9 @@ impl App {
                         Vec::new(),
                     )
                     .files;
+                }
+                if !exec.paths.is_empty() {
+                    parked.paths = exec.paths;
                 }
                 if !is_draft {
                     self.kernel

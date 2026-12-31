@@ -20,6 +20,13 @@ use opencode_storage::WindowFrame as Frame;
 const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
 /// Desktop's Settings window size, in points, when none was saved (`windows/index.ts`, `opencode#67759`).
 const SETTINGS_DEFAULT_SIZE: (f32, f32) = (980.0, 720.0);
+/// Win32 places iconic (minimized) windows at `(-32000, -32000)` in physical desktop pixels.
+const WIN32_ICONIC_COORD: i32 = -32000;
+
+/// Returns `true` on Windows when both coordinates hit Win32's iconic (minimized) sentinel.
+pub(super) const fn is_win32_iconic_position(x: i32, y: i32) -> bool {
+    cfg!(windows) && x <= WIN32_ICONIC_COORD && y <= WIN32_ICONIC_COORD
+}
 
 /// A frame a window restores to: its top-left and its content size, in desktop pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,20 +106,22 @@ impl Placement {
         if p.minimized {
             return (self, None);
         }
-        let (was, before) = match self {
-            Placement::Opening { mode, normal, .. } => (mode, normal),
+        let (was, before, before_display) = match self {
+            Placement::Opening { mode, normal, .. } => (mode, normal, None),
             #[cfg(target_os = "linux")]
-            Placement::Sized { mode, .. } => (mode, None),
-            Placement::Placed { mode, normal, .. } => (mode, Some(normal)),
+            Placement::Sized { mode, display, .. } => (mode, None, display),
+            Placement::Placed { mode, normal, display } => (mode, Some(normal), display),
         };
-        let current = (p.content_size.0 > 0 && p.content_size.1 > 0)
+        let iconic_pos = is_win32_iconic_position(p.position.0, p.position.1);
+        let current = (p.content_size.0 > 0 && p.content_size.1 > 0 && !iconic_pos)
             .then_some(Normal { position: p.position, size: p.content_size });
         let restore = p
             .restore
-            .filter(|(_, (w, h))| *w > 0 && *h > 0)
+            .filter(|((x, y), (w, h))| *w > 0 && *h > 0 && !is_win32_iconic_position(*x, *y))
             .map(|(position, size)| Normal { position, size });
-        // Win32 can transiently report a zero-extent client rect without `minimized`:
-        // never clobber the saved restored frame with one.
+        // Win32 can transiently report a zero-extent client rect or iconic `(-32000, -32000)`
+        // position without `minimized`: never clobber the saved restored frame with one, while
+        // preserving a valid `restore` rect when provided.
         let (mode, normal) = match (p.full_screen, p.maximized) {
             // Full screen hides the frame it came from: keep the one from before it.
             (true, _) => {
@@ -125,12 +134,20 @@ impl Placement {
                 (Mode::Maximized, normal)
             }
             // Restored, or snapped: where it is on screen, as Desktop saves `getBounds()`.
+            // When `position` hit Win32's iconic sentinel without `minimized`, keep a valid
+            // `restore` rect (and prior mode) rather than dropping it.
             (false, false) => {
-                let Some(normal) = current else { return (self, None) };
-                (Mode::Restored, normal)
+                if let Some(normal) = current {
+                    (Mode::Restored, normal)
+                } else if iconic_pos && let Some(normal) = restore {
+                    (was, normal)
+                } else {
+                    return (self, None);
+                }
             }
         };
-        let display = p.display.map(|((x, y), (w, h))| [x, y, w as i32, h as i32]);
+        let p_display = p.display.map(|((x, y), (w, h))| [x, y, w as i32, h as i32]);
+        let display = if iconic_pos { before_display.or(p_display) } else { p_display.or(before_display) };
         let next = Placement::Placed { mode, normal, display };
         (next, Some(next.frame()))
     }
@@ -310,19 +327,66 @@ pub fn apply_wayland_opening_size(f: &Frame, scale: &mut f32, app_size: &mut (f3
     }
 }
 
+/// Resolves the connected display `f` opens on, preferring an exact `f.display` bounds match over
+/// center-point containment so mixed-DPI macOS displays whose per-screen physical rects overlap
+/// (for example, a 2x primary beside a 1x secondary) keep their saved monitor.
+pub fn target_display<'a>(f: &Frame, displays: &'a [Display]) -> Option<&'a Display> {
+    let bounds = |d: &Display| [d.position.0, d.position.1, d.size.0 as i32, d.size.1 as i32];
+    let center = f.x.zip(f.y).map(|(x, y)| {
+        (x.saturating_add((f.width / 2) as i32), y.saturating_add((f.height / 2) as i32))
+    });
+    let contains_center = |d: &Display| {
+        let Some((cx, cy)) = center else { return true };
+        let b = bounds(d);
+        cx >= b[0] && cy >= b[1] && cx < b[0].saturating_add(b[2]) && cy < b[1].saturating_add(b[3])
+    };
+    if let Some(saved) = f.display
+        && let Some(matched) = displays.iter().find(|d| bounds(d) == saved)
+        && (f.maximized || f.full_screen || contains_center(matched))
+    {
+        return Some(matched);
+    }
+    center.and_then(|_| displays.iter().find(|d| contains_center(d)))
+}
+
 /// Applies an opening `frame` to `spec`. On Wayland, leaves `position` and `physical_size` unset
-/// so the logical `AppSpec::size` seeded by the caller is used directly.
-pub fn apply_frame<A>(
+/// so the logical `AppSpec::size` seeded by the caller is used directly. Elsewhere, passes the
+/// matched display's explicit target for full-screen opens (and converts macOS physical origins to
+/// logical points using that display's own scale so overlapping mixed-DPI rects do not drift to
+/// the main screen).
+pub fn apply_frame<A: 'static>(
     mut spec: rune::WindowSpec<A>,
     frame: Option<Frame>,
+    displays: &[Display],
     wayland: bool,
 ) -> rune::WindowSpec<A> {
     if let Some(f) = frame {
+        let target = (!wayland).then(|| target_display(&f, displays)).flatten();
         if !wayland {
-            spec.options.position = f.x.zip(f.y);
             spec.options.physical_size = Some((f.width, f.height));
+            if let Some((x, y)) = f.x.zip(f.y) {
+                #[cfg(target_os = "macos")]
+                let logical = target
+                    .map(|d| d.scale)
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| (f64::from(x) / s, f64::from(y) / s));
+                #[cfg(not(target_os = "macos"))]
+                let logical: Option<(f64, f64)> = None;
+                if let Some(pos) = logical {
+                    spec = spec.logical_position(pos);
+                } else {
+                    spec.options.position = Some((x, y));
+                }
+            }
         }
-        spec = spec.maximized(f.maximized).full_screen(f.full_screen);
+        spec = spec.maximized(f.maximized);
+        if f.full_screen
+            && let Some(id) = target.and_then(|d| d.id.clone())
+        {
+            spec = spec.full_screen_on(rune::DisplayTarget::Id(id));
+        } else {
+            spec = spec.full_screen(f.full_screen);
+        }
     }
     spec
 }

@@ -402,6 +402,7 @@ impl EngineManager {
         let arm_now = agent_driven || is_preview || ext_deferred;
         // Only consume preserved hibernated download generations after browser creation succeeds.
         let prior_download_gens = self.hibernated_downloads.remove(&tab_id).unwrap_or_default();
+        let had_awake = self.has_awake_tabs();
         self.tabs.insert(
             tab_id,
             ManagedTab {
@@ -433,6 +434,9 @@ impl EngineManager {
             self.send_color_scheme(&t.host, dark);
         }
         self.on_tab_opened(tab_id, focused, is_popup);
+        if !had_awake && self.has_awake_tabs() {
+            self.cookies.flush_on_wake(&self.contexts);
+        }
         if !isolated && !is_preview && !is_popup {
             self.notify_ext_tab_opened(tab_id, &initial_url, width_pt, height_pt, focused, ext_open_request_id, agent_driven);
         }
@@ -544,6 +548,7 @@ impl EngineManager {
         use crate::wire::{ContextMenuCommand, HostMsg as M};
         match msg {
             M::TypedCdpCall { tab_id, .. }
+            | M::NavigatePreview { tab_id, .. }
             | M::CdpCall { tab_id, .. }
             | M::UploadFiles { tab_id, .. }
             | M::DropFiles { tab_id, .. }

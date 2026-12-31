@@ -16,7 +16,6 @@ use opencode_plugin_runtime::js::{Completer, Data, DirectArgs, HostCtx, JsError,
 pub use super::fs_net_adapter::build_http as build;
 pub(super) use super::fs_net_adapter::{attach_server_asyncs, pair_spec, rpc_spec};
 use super::fs_net_adapter::{fs_net_env, with_host, with_host_opt};
-use super::fs_net_host::{Caller, RequireCap};
 use response::dispatch_server_response;
 
 pub(super) fn build_http_host(ctx: &mut HostCtx<'_>, half: spec::Half, obj: Val) -> JsResult<()> {
@@ -54,6 +53,22 @@ pub(super) fn relative_path(path: String, directory: String) -> JsResult<Option<
     Ok(verified.then_some(rel))
 }
 
+/// Validates that a server request path starts with a single `'/'` (after stripping any `local:`
+/// prefix), has no backslashes in its pathname (before `'?'`/`'#'`, so Windows paths in query
+/// strings remain valid), and contains no ASCII control bytes.
+pub(super) fn validate_server_path(path: &str) -> Result<(), String> {
+    let clean = path.strip_prefix("local:").unwrap_or(path);
+    let pathname = clean.split(['?', '#']).next().unwrap_or(clean);
+    if !pathname.starts_with('/')
+        || pathname.starts_with("//")
+        || pathname.contains('\\')
+        || clean.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(format!("Server request path must start with '/': {path:?}"));
+    }
+    Ok(())
+}
+
 /// Attaches handwritten `RequestAsync` onto the `Server` service object (lenient method-case
 /// normalization and unknown-method fallback to `POST`).
 pub(super) fn attach_server_asyncs_host(
@@ -61,10 +76,9 @@ pub(super) fn attach_server_asyncs_host(
     obj: Val,
     app_half: bool,
     is_builtin_goal: bool,
-    require_cap: RequireCap,
 ) -> JsResult<()> {
     async_method(ctx, obj, server_binding::KEY_REQUEST_ASYNC.as_str(), move |ctx, args, done| {
-        request(ctx, args, done, &require_cap, app_half, is_builtin_goal)
+        request(ctx, args, done, app_half, is_builtin_goal)
     })
 }
 
@@ -103,13 +117,24 @@ fn decode_server_opts(
     Ok(server_opts_from_spec(opts))
 }
 
+pub(super) fn is_local_alias(target: &str) -> bool {
+    matches!(
+        target,
+        opencode_kit::servers::ServerScope::LOCAL | opencode_kit::servers::ServerKey::SIDECAR
+    )
+}
+
 fn dispatch_server(
     app_half: bool,
     explicit_server: Option<String>,
     path: String,
     work: impl FnOnce(opencode_kit::client::Server, String) -> opencode_kit::async_task::BoxFuture<'static, ()> + Send + 'static,
-    on_unavailable: impl FnOnce(String),
+    on_unavailable: impl FnOnce(String) + Send + 'static,
 ) -> JsResult<()> {
+    if let Err(msg) = validate_server_path(&path) {
+        on_unavailable(msg);
+        return Ok(());
+    }
     let path = if explicit_server.is_none() && app_half && !path.starts_with("local:") {
         format!("local:{path}")
     } else {
@@ -121,46 +146,56 @@ fn dispatch_server(
         let (Some(work), Some(on_unavailable)) = (work.take(), on_unavailable.take()) else {
             return;
         };
-        if let Some(target) = explicit_server {
+        let (srv, clean, resolve_local) = if let Some(target) = explicit_server {
             let stripped = path.strip_prefix("local:").map(str::to_owned);
             let clean = stripped.unwrap_or(path);
-            match host.live_server_for_target(&target) {
-                Some(srv) => opencode_plugin_runtime::tasks::run_async(async move { work(srv, clean).await }),
-                None => on_unavailable(format!("Server {target:?} is not connected")),
+            let Some(srv) = host.live_server_for_target(&target) else {
+                on_unavailable(format!("Server {target:?} is not connected"));
+                return;
+            };
+            (srv, clean, is_local_alias(&target))
+        } else {
+            let local = path.starts_with("local:");
+            let own_server = fs_net_env().own_server;
+            if !host.live() && (!local || own_server().is_none()) {
+                let error = if local { "This app has no local server" } else { "This window has no server" };
+                on_unavailable(error.into());
+                return;
             }
-            return;
-        }
-        let local = path.starts_with("local:");
-        let own_server = fs_net_env().own_server;
-        if !host.live() && (!local || own_server().is_none()) {
-            let error = if local { "This app has no local server" } else { "This window has no server" };
-            on_unavailable(error.into());
-            return;
-        }
-        let own = own_server();
-        let stripped = path.strip_prefix("local:").map(str::to_owned);
-        match (stripped, own) {
-            (Some(local), Some(own)) => {
-                opencode_plugin_runtime::tasks::run_async(async move { work(own, local).await });
-            }
-            (local, _) => {
-                let is_local = local.is_some();
-                let path = local.unwrap_or(path);
-                match host.live_server_cloned() {
-                    Some(srv) => {
-                        opencode_plugin_runtime::tasks::run_async(async move { work(srv, path).await });
-                    }
-                    None => {
+            let own = own_server();
+            let stripped = path.strip_prefix("local:").map(str::to_owned);
+            match (stripped, own) {
+                (Some(local), Some(own)) => (own, local, true),
+                (local, _) => {
+                    let is_local = local.is_some();
+                    let path = local.unwrap_or(path);
+                    let Some(srv) = host.live_server_cloned() else {
                         let error = if is_local {
                             "This app has no local server"
                         } else {
                             "This window has no server"
                         };
                         on_unavailable(error.into());
-                    }
+                        return;
+                    };
+                    (srv, path, is_local || host.active_is_own_server())
                 }
             }
-        }
+        };
+        let resolve_own = resolve_local.then_some(fs_net_env().resolve_own_server);
+        opencode_plugin_runtime::tasks::run_async(async move {
+            let srv = match resolve_own {
+                Some(resolve) => match resolve(Some(srv)) {
+                    Ok(srv) => srv,
+                    Err(err) => {
+                        on_unavailable(err);
+                        return;
+                    }
+                },
+                None => srv,
+            };
+            work(srv, clean).await;
+        });
     })
     .ok_or_else(|| JsError::runtime("Server request needs a window"))?;
     Ok(())
@@ -171,14 +206,10 @@ fn request(
     ctx: &mut HostCtx<'_>,
     args: DirectArgs<'_>,
     done: Completer,
-    require_cap: &RequireCap,
     app_half: bool,
     is_builtin_goal: bool,
 ) -> JsResult<()> {
     let method = arg_str(ctx, args, 0)?;
-    if !matches!(method.trim().to_ascii_uppercase().as_str(), "GET" | "HEAD") {
-        require_cap(spec::Capability::ServerWrite, "Server.RequestAsync")?;
-    }
     let path = arg_str(ctx, args, 1)?;
     let body_val = arg_val(args, 2);
     let options = arg_val(args, 3);
@@ -193,12 +224,10 @@ fn request(
 
 /// `Server.PairAsync(options?)`: calls `POST /api/pair` on the target server.
 pub(super) fn pair_spec_host(
-    caller: Caller<'_>,
     options: Option<spec::ServerRequestOptions>,
     done: TypedCompleter<Option<spec::PairingCode>>,
     app_half: bool,
 ) -> JsResult<()> {
-    caller.require(spec::Capability::ServerWrite, "Server.PairAsync")?;
     let (explicit_server, params) = server_opts_from_spec(options);
     let done = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
     let done_err = done.clone();
@@ -254,7 +283,6 @@ fn valid_rpc_segment(seg: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rpc_spec_host(
     ctx: &mut HostCtx<'_>,
-    caller: Caller<'_>,
     rpc_id: String,
     method: String,
     input: Option<Val>,
@@ -262,9 +290,6 @@ pub(super) fn rpc_spec_host(
     done: TypedCompleter<spec::ServerResponse>,
     app_half: bool,
 ) -> JsResult<()> {
-    if !caller.allows(spec::Capability::ServerRpc) && !caller.allows(spec::Capability::ServerWrite) {
-        caller.require(spec::Capability::ServerRpc, "Server.RpcAsync")?;
-    }
     let (rpc_id, method) = (rpc_id.trim(), method.trim());
     if !valid_rpc_segment(rpc_id) || !valid_rpc_segment(method) {
         done.resolve(spec::ServerResponse {

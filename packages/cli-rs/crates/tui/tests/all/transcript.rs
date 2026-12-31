@@ -85,7 +85,9 @@ struct View {
 
 deref_harness!(View);
 
-fn open(width: u16, height: u16, id: &str, messages: Vec<Value>, info: Info) -> View {
+fn open(width: u16, height: u16, id: &str, messages: Vec<Value>, mut info: Info) -> View {
+    // Tests here expect classic Low (footers and folded groups visible) unless they set a verbosity.
+    info.session.get_or_insert_with(Session::default).verbosity.get_or_insert(Verbosity::Medium);
     let gate = Arc::new(Semaphore::new(0));
     let older = Arc::new(AtomicUsize::new(0));
     let fixture =
@@ -112,7 +114,7 @@ impl View {
 }
 
 fn medium() -> Session {
-    Session { verbosity: Some(Verbosity::Medium), ..Session::default() }
+    Session { verbosity: Some(Verbosity::High), ..Session::default() }
 }
 
 fn event(kind: &str, seq: u64, data: Value) -> Value {
@@ -264,6 +266,19 @@ fn a_streamed_reply_updates_in_place_and_gains_its_footer() {
     // The group's duration counts finished parts only, so this part adds none.
     assert!(screen.lines().any(|line| line.trim() == "+ Thought"), "{screen}");
     assert!(screen.contains("The plan has three steps."), "{screen}");
+}
+
+/// A streamed reply ends Markdown streaming while tools in the same step still run (TS #77122).
+#[test]
+fn a_streamed_reply_shows_its_last_line_while_the_step_is_open() {
+    let text = "[Release](https://example.com) merged. STREAMED_END";
+    let reply = assistant("msg_2", 2000, json!([{ "type": "text", "text": text }]), None);
+    let h = open(80, 20, "ses_s", vec![user("msg_1", 1000, "Status?"), reply], Info::default());
+    let before = h.wait_for("Status?");
+    assert!(!before.contains("STREAMED_END"), "held while streaming:\n{before}");
+    h.apply(event("session.step.streamed", 1, json!({ "sessionID": "ses_s", "assistantMessageID": "msg_2" })));
+    let after = h.wait_for("STREAMED_END");
+    assert!(!after.contains("Build ·"), "step stays open:\n{after}");
 }
 
 /// 50 turns of 6 rows each; the first page (20 messages) is 60 rows, 40 of them mounted.

@@ -77,6 +77,10 @@ pub fn console_mcps(entries: &[Value], active: Option<&[Value]>) -> Vec<ConsoleM
         }
         let Some(servers) = entry["info"]["mcp"]["servers"].as_object() else { continue };
         for (name, config) in servers {
+            // A bare `{ "disabled": true }` disables the inherited server without replacing it.
+            if config.get("type").is_none() {
+                continue;
+            }
             effective.insert(name.as_str(), config);
         }
     }
@@ -221,7 +225,8 @@ fn gateway_workspace(headers: &Value) -> Option<String> {
     }
     let unpadded = claims.trim_end_matches('=');
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(unpadded).ok()?;
-    let json: Value = serde_json::from_slice(&bytes).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let json: Value = serde_json::from_str(text).ok()?;
     let w = json["w"].as_str()?;
     (!w.is_empty()).then(|| w.to_owned())
 }

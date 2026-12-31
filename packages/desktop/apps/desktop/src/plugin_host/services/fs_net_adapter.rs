@@ -24,6 +24,56 @@ use crate::plugin_host::cx;
 use crate::plugin_host::plugin::{Half, Kind};
 use crate::plugin_host::vm::Vmx;
 
+const NO_LOCAL_SERVER: &str = "This app has no local server";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn resolve_local_sidecar_blocking(fallback: Option<Server>) -> Result<Server, String> {
+    use crate::servers::sidecar;
+    use opencode_kit::servers::ServerKey;
+
+    if crate::servers::local_server_disabled() {
+        return Err(NO_LOCAL_SERVER.into());
+    }
+    if sidecar::managed() {
+        let starting = sidecar::is_starting();
+        if !starting && let Some(published) = sidecar::current() {
+            return Ok(published.with_scope(ServerKey::SIDECAR));
+        }
+        if starting {
+            let pub_ver = sidecar::published_version();
+            match sidecar::connection() {
+                Ok(actual) => return Ok(actual.with_scope(ServerKey::SIDECAR)),
+                Err(err) => {
+                    if !crate::servers::local_server_disabled() {
+                        if sidecar::published_version() != pub_ver
+                            && !sidecar::is_starting()
+                            && let Some(published) = sidecar::current()
+                        {
+                            return Ok(published.with_scope(ServerKey::SIDECAR));
+                        }
+                        if sidecar::bundled_probe_version().is_none() {
+                            let plain = crate::servers::dev_fallback_server();
+                            if plain.reachable() {
+                                return Ok(plain.with_scope(ServerKey::SIDECAR));
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if !crate::servers::local_server_disabled() && let Some(published) = sidecar::current() {
+            return Ok(published.with_scope(ServerKey::SIDECAR));
+        }
+    }
+    fallback.ok_or_else(|| NO_LOCAL_SERVER.into())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn resolve_local_sidecar_blocking(fallback: Option<Server>) -> Result<Server, String> {
+    fallback.ok_or_else(|| NO_LOCAL_SERVER.into())
+}
+
 #[inline]
 pub(super) fn fs_net_env() -> PluginFsNetEnv {
     PluginFsNetEnv {
@@ -31,6 +81,7 @@ pub(super) fn fs_net_env() -> PluginFsNetEnv {
         downloads_dir: crate::dirs::downloads,
         relative_path: crate::tool_open::relative,
         own_server: crate::servers::runtime::own_server,
+        resolve_own_server: resolve_local_sidecar_blocking,
     }
 }
 
@@ -47,11 +98,7 @@ pub(super) fn with_host_opt<R>(f: impl FnOnce(&dyn PluginFsNetHost) -> R) -> Opt
 
 #[inline]
 fn caller(half: &Half) -> Caller<'_> {
-    Caller {
-        id: &half.id,
-        tier: half.tier,
-        capabilities: half.capabilities.get(),
-    }
+    Caller { id: &half.id }
 }
 
 fn ask(plugin: &Rc<str>, request: FsNetRequest) {
@@ -117,6 +164,10 @@ impl PluginFsNetHost for App {
     fn live_server_for_target(&self, target: &str) -> Option<Server> {
         let key = super::session::resolve_server_key(target);
         super::session::live_server(self, &key)
+    }
+
+    fn active_is_own_server(&self) -> bool {
+        crate::servers::runtime::active(self).is_sidecar()
     }
 
     fn active_server_id(&self) -> String {
@@ -187,6 +238,7 @@ impl WorkspaceHost {
     fn is_window(&self) -> bool {
         self.vmx.half.kind == Kind::Window
     }
+
 }
 
 impl binding::Service for WorkspaceHost {
@@ -207,10 +259,6 @@ impl binding::Service for WorkspaceHost {
         content: String,
         done: TypedCompleter<spec::SaveResult>,
     ) -> JsResult<()> {
-        self.vmx.half.require(
-            spec::Capability::WorkspaceWrite,
-            "Workspace.SaveDownloadAsync",
-        )?;
         super::net::save_download_spec(name, content, done);
         Ok(())
     }
@@ -236,9 +284,6 @@ impl binding::Service for WorkspaceHost {
     }
 
     fn open_in(&self, _ctx: &mut HostCtx<'_>, app_id: String, path: String) -> JsResult<()> {
-        self.vmx
-            .half
-            .require(spec::Capability::WorkspaceWrite, "Workspace.OpenIn")?;
         cx::ask(&self.vmx.half.id, cx::Request::OpenIn { app: app_id, path });
         Ok(())
     }
@@ -316,9 +361,6 @@ impl binding::Service for WorkspaceHost {
         opts: Option<spec::WriteFileOptions>,
         done: TypedCompleter<spec::WriteFileResult>,
     ) -> JsResult<()> {
-        self.vmx
-            .half
-            .require(spec::Capability::WorkspaceWrite, "Workspace.WriteFileAsync")?;
         super::workspace::write_file(path, content, opts.unwrap_or_default(), done);
         Ok(())
     }
@@ -359,11 +401,7 @@ impl binding::Service for WorkspaceHost {
         opts: Option<spec::CreateDirOptions>,
         done: TypedCompleter<spec::WriteFileResult>,
     ) -> JsResult<()> {
-        self.vmx
-            .half
-            .require(spec::Capability::WorkspaceWrite, "Workspace.CreateDirAsync")?;
         super::workspace_fs::create_dir_spec(
-            caller(&self.vmx.half),
             path,
             opts.and_then(|o| o.recursive) == Some(true),
             done,
@@ -378,12 +416,7 @@ impl binding::Service for WorkspaceHost {
         opts: Option<spec::DeleteFileOptions>,
         done: TypedCompleter<spec::WriteFileResult>,
     ) -> JsResult<()> {
-        self.vmx.half.require(
-            spec::Capability::WorkspaceWrite,
-            "Workspace.DeleteFileAsync",
-        )?;
         super::workspace_fs::delete_file_spec(
-            caller(&self.vmx.half),
             path,
             opts.and_then(|o| o.recursive) == Some(true),
             done,
@@ -399,12 +432,7 @@ impl binding::Service for WorkspaceHost {
         opts: Option<spec::RenameFileOptions>,
         done: TypedCompleter<spec::WriteFileResult>,
     ) -> JsResult<()> {
-        self.vmx.half.require(
-            spec::Capability::WorkspaceWrite,
-            "Workspace.RenameFileAsync",
-        )?;
         super::workspace_fs::rename_file_spec(
-            caller(&self.vmx.half),
             from,
             to,
             opts.and_then(|o| o.overwrite) == Some(true),
@@ -430,10 +458,6 @@ impl binding::Service for WorkspaceHost {
         content: Vec<u8>,
         done: TypedCompleter<bool>,
     ) -> JsResult<()> {
-        self.vmx.half.require(
-            spec::Capability::WorkspaceWrite,
-            "Workspace.SaveFileAsAsync",
-        )?;
         super::workspace_fs::save_file_as_spec(caller(&self.vmx.half), name, content, done);
         Ok(())
     }
@@ -472,33 +496,25 @@ pub fn build_http(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()
 /// Attaches handwritten `RequestAsync` onto the `Server` service object (lenient method-case
 /// normalization and unknown-method fallback to `POST`).
 pub(super) fn attach_server_asyncs(ctx: &mut HostCtx<'_>, vmx: &Rc<Vmx>, obj: Val) -> JsResult<()> {
-    let half = vmx.half.clone();
+    let half = &vmx.half;
     let app_half = half.kind == Kind::App;
     let is_builtin_goal = !app_half && half.is_builtin_or_override("goal");
-    super::net::attach_server_asyncs_host(
-        ctx,
-        obj,
-        app_half,
-        is_builtin_goal,
-        Box::new(move |cap, api| half.require(cap, api)),
-    )
+    super::net::attach_server_asyncs_host(ctx, obj, app_half, is_builtin_goal)
 }
 
 /// `Server.PairAsync(options?)`: calls `POST /api/pair` on the target server.
 pub(super) fn pair_spec(
-    half: &Half,
     options: Option<spec::ServerRequestOptions>,
     done: TypedCompleter<Option<spec::PairingCode>>,
     app_half: bool,
 ) -> JsResult<()> {
-    super::net::pair_spec_host(caller(half), options, done, app_half)
+    super::net::pair_spec_host(options, done, app_half)
 }
 
 /// `Server.RpcAsync(rpcId, method, input?, options?)`: `POST /api/rpc/<rpcId>/<method>`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rpc_spec(
     ctx: &mut HostCtx<'_>,
-    half: &Half,
     rpc_id: String,
     method: String,
     input: Option<Val>,
@@ -506,14 +522,5 @@ pub(super) fn rpc_spec(
     done: TypedCompleter<spec::ServerResponse>,
     app_half: bool,
 ) -> JsResult<()> {
-    super::net::rpc_spec_host(
-        ctx,
-        caller(half),
-        rpc_id,
-        method,
-        input,
-        options,
-        done,
-        app_half,
-    )
+    super::net::rpc_spec_host(ctx, rpc_id, method, input, options, done, app_half)
 }

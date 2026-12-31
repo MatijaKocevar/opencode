@@ -6,10 +6,18 @@ export type ServerInfo = {
   hostname?: string | undefined
   urls: Array<string>
   paths: { tmp: string }
-  capabilities?: { persistentPty?: boolean | undefined } | undefined
+  capabilities?:
+    | {
+        persistentPty?: boolean | undefined
+        devices?:
+          | { management?: boolean | undefined; p2pPairing?: boolean | undefined; relays?: Array<string> | undefined }
+          | undefined
+      }
+    | undefined
+  relays?: Array<string> | undefined
 }
 
-export type PairingCode = { code: string; expires_in: number }
+export type PairingCode = { code: string; expires_in: number; id?: string | undefined; words?: boolean | undefined }
 
 export type PairingSession = { token: string }
 
@@ -255,6 +263,8 @@ export type ModelMaxTokensField = "max_completion_tokens" | "max_tokens"
 
 export type ModelCacheFormat = "anthropic" | "alibaba"
 
+export type ModelToolUpdate = "add" | "remove" | "replace"
+
 export type ModelMediaInput = "assets" | "state" | "root"
 
 export type ModelRealtimeAuth = "ephemeral" | "none" | "direct"
@@ -415,10 +425,6 @@ export type FormWhen1 = { key: string; op: "eq" | "neq"; value: string | number 
 
 export type FormValue1 = string | number | boolean | Array<string>
 
-export type EnvSecretName = string
-
-export type EnvSecretScope = "global" | "project"
-
 export type SessionStatus =
   | { type: "idle" }
   | {
@@ -441,6 +447,13 @@ export type SpaceRevision = number
 export type PersistentPtyHandoff = { directory: string; instanceID: string; ticket: string; expiresAt: number }
 
 export type BlobListCursor = string
+
+export type BrowserTunnelToken = {
+  ticket: string
+  expiresIn: number
+  protocol: 1
+  path: "/api/experimental/browser/tunnel"
+}
 
 export type AutomationID = string
 
@@ -476,23 +489,27 @@ export type ArtifactID = string
 
 export type ArtifactTime = { created: number; updated: number }
 
-export type EnvSecretID = string
+export type DeviceKind = "worker" | "client" | "legacy"
 
-export type MachineTransport =
+export type DeviceTransport =
+  | { type: "p2p"; route?: { path: "direct" | "relayed"; rtt?: number } }
   | { type: "websocket" }
-  | { type: "iroh"; route?: { path: "direct" | "relayed"; rtt: number } }
+  | { type: "http" }
+  | { type: "blood-p2p"; route?: { path: "direct" | "relayed"; rtt: number } }
 
 export type MachineRefusal = { type: "protocol-mismatch"; worker: number; server: number } | { type: "protocol-error" }
 
-export type MachineReach = { type: "url"; url: string }
+export type DeviceAddResult = { id: string; code: string; expires_in: number }
 
 export type MachineVersion = string
 
 export type MachineUpdateState = "downloading" | "draining" | "restarting" | "up-to-date"
 
-export type MachineFileTicket = { url: string; expires?: number | undefined }
+export type DevicePairState = "pending" | "paired" | "cancelled" | "expired" | "guess_limit" | "policy"
 
-export type MachineFileEntry = { path: string; type: "file" | "directory" }
+export type DeviceFileTicket = { url: string; expires?: number | undefined }
+
+export type DeviceFileEntry = { path: string; type: "file" | "directory" }
 
 export type PushSettings = { paused: boolean; until?: number }
 
@@ -929,6 +946,7 @@ export type ModelCompatibility = {
   supportsThinkingBlockBinding?: boolean
   supportsEffortUpdates?: boolean
   supportsSystemUpdates?: boolean
+  supportsToolUpdates?: Array<ModelToolUpdate>
   mediaInput?: ModelMediaInput
 }
 
@@ -1327,30 +1345,22 @@ export type ArtifactInfo = {
   time: ArtifactTime
 }
 
-export type EnvSecretSummary = {
-  id: EnvSecretID
-  name: EnvSecretName
-  scope: EnvSecretScope
-  projectID?: ProjectID
-  timeCreated: number
-  timeUpdated: number
+export type DeviceSummary = {
+  id: string
+  name?: string | null | undefined
+  role: string
+  kind: DeviceKind
+  platform?: string | null | undefined
 }
 
-export type MachineStatus =
+export type DeviceStatus =
   | { type: "unpaired" }
   | { type: "offline" }
-  | { type: "online"; os: string; arch: string; version?: string; connection?: MachineTransport }
+  | { type: "online"; os?: string; arch?: string; version?: string; connection?: DeviceTransport }
   | { type: "incompatible"; reason: MachineRefusal }
 
-export type MachineInvite = {
-  name: string
-  join: string
-  expires: number
-  reach: Array<MachineReach | { type: "iroh"; relays?: Array<string> }>
-}
-
-export type MachineUpdateResult = {
-  machine: string
+export type DeviceUpdateResult = {
+  device: string
   version: MachineVersion
   state: MachineUpdateState
   runningProcesses?: number
@@ -2498,15 +2508,6 @@ export type SessionAssetRemoved = {
   data: { sessionID: SessionID; assetID: string }
 }
 
-export type EnvSecretUpdated = {
-  id: EventID
-  created: number
-  metadata?: { [x: string]: any }
-  type: "env_secret.updated"
-  location?: LocationRef
-  data: { name: EnvSecretName; scope: EnvSecretScope; projectID?: ProjectID }
-}
-
 export type SessionStatusUpdated = {
   id: EventID
   created: number
@@ -2843,7 +2844,20 @@ export type ArtifactContent = {
   source: "live" | "snapshot"
 }
 
-export type MachineInfo = { id: string; status: MachineStatus }
+export type DevicePairStatus = { id: string; status: DevicePairState; device?: DeviceSummary | undefined }
+
+export type DeviceInfo = {
+  id: string
+  name?: string | null | undefined
+  role: string
+  kind: DeviceKind
+  platform?: string | null | undefined
+  pairedAt?: number | null | undefined
+  lastSeen?: number | null | undefined
+  current: boolean
+  status: DeviceStatus
+  runningProcesses?: number | undefined
+}
 
 export type PushDevice = {
   id: PushDeviceID
@@ -3100,6 +3114,7 @@ export type ConfigEntry =
                   protocol?: McpProtocol
                   pool?: boolean
                 }
+              | { disabled: true }
           }
         }
         compaction?: {
@@ -3208,28 +3223,20 @@ export type ConfigEntry =
           console_watches?: boolean
           model_promotions?: boolean
           model_speeds?: boolean
-          full_codemode?: boolean
-          codemode_wait?: boolean
-          subagent_join?: boolean
           codemode_repl?: boolean
-          codemode_shell_timeout?: boolean
           codemode_agents?: boolean
-          machines?: boolean
+          devices?: boolean
           home_memory?: boolean
           project_overlay?: boolean
-          opencode_api?: boolean
-          idle_compaction?: boolean
-          compaction_jobs?: boolean
           sqlite_fts?: boolean
           portkey?: boolean
           bifrost?: boolean
-          identity_status?: boolean
-          browser_stream_tunnel?: boolean
           rich_media?: boolean
           mcp_apps?: boolean
-          no_project?: boolean
           sidebar_multi_select?: boolean
-          env_secrets?: boolean
+          side_threads?: boolean
+          remote_gui_plugins?: boolean
+          full_codemode?: boolean | { [x: string]: boolean }
           video_generate?:
             | boolean
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string }; duration?: number }
@@ -3239,7 +3246,7 @@ export type ConfigEntry =
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string } }
           subagent_depth?: number
           location_idle_timeout?: string | false
-          machine_relays?: Array<string> | false
+          device_relays?: Array<string> | false
           policies?: Array<{
             action:
               | "provider.use"
@@ -3690,7 +3697,6 @@ export type V2Event =
   | SessionAssetAdded
   | SessionAssetUpdated
   | SessionAssetRemoved
-  | EnvSecretUpdated
   | SessionStatusUpdated
   | SessionIdle
   | TuiPromptAppend
@@ -4035,13 +4041,21 @@ export type ArtifactNotFoundError = {
 export const isArtifactNotFoundError = (value: unknown): value is ArtifactNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ArtifactNotFoundError"
 
-export type MachineNotFoundError = {
-  readonly _tag: "MachineNotFoundError"
-  readonly machine: string
+export type DeviceNotFoundError = {
+  readonly _tag: "DeviceNotFoundError"
+  readonly device: string
   readonly message: string
 }
-export const isMachineNotFoundError = (value: unknown): value is MachineNotFoundError =>
-  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "MachineNotFoundError"
+export const isDeviceNotFoundError = (value: unknown): value is DeviceNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "DeviceNotFoundError"
+
+export type PairingNotFoundError = {
+  readonly _tag: "PairingNotFoundError"
+  readonly id: string
+  readonly message: string
+}
+export const isPairingNotFoundError = (value: unknown): value is PairingNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "PairingNotFoundError"
 
 export type PushDeviceNotFoundError = {
   readonly _tag: "PushDeviceNotFoundError"
@@ -4075,7 +4089,7 @@ export type ServerInfoOutput = ServerInfo
 
 export type ServerPairOutput = PairingCode
 
-export type ServerConnectInput = { readonly code: string }
+export type ServerConnectInput = { readonly code: string; readonly name?: string | undefined }
 
 export type ServerConnectOutput = PairingSession
 
@@ -4120,6 +4134,13 @@ export type PluginUpdateInput = {
 }
 
 export type PluginUpdateOutput = void
+
+export type ExperimentalPluginGuiBundleInput = {
+  readonly pluginID: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+
+export type ExperimentalPluginGuiBundleOutput = globalThis.Uint8Array
 
 export type SessionListInput = {
   readonly limit?: number | undefined
@@ -4686,6 +4707,20 @@ export type ExperimentalSessionImportOutput = { data: SessionInfo }["data"]
 export type ExperimentalSessionExportInput = { readonly sessionID: string; readonly sanitize?: boolean | undefined }
 
 export type ExperimentalSessionExportOutput = { data: SessionTransferData }["data"]
+
+export type ExperimentalSessionSideCreateInput = { readonly sessionID: string; readonly question: string }
+
+export type ExperimentalSessionSideCreateOutput = { data: SessionInfo }["data"]
+
+export type ExperimentalSessionSideListInput = { readonly sessionID: string }
+
+export type ExperimentalSessionSideListOutput = { data: Array<SessionInfo> }["data"]
+
+export type ExperimentalSessionSideMetadataInput = { readonly sessionID: string }
+
+export type ExperimentalSessionSideMetadataOutput = {
+  data: { mainSessionID: SessionID; agent?: AgentID | null; model?: ModelRef | null } | null
+}["data"]
 
 export type ExperimentalSessionSkillInput = {
   readonly sessionID: string
@@ -5387,7 +5422,6 @@ export type EventSubscribeInput = {
         | "session.asset.added"
         | "session.asset.updated"
         | "session.asset.removed"
-        | "env_secret.updated"
         | "session.status"
         | "session.idle"
         | "tui.prompt.append"
@@ -5546,7 +5580,21 @@ export type ExperimentalBlobRemoveInput = { readonly blobID: string }
 
 export type ExperimentalBlobRemoveOutput = void
 
-export type ExperimentalBrowserTunnelOutput = boolean
+export type ExperimentalBrowserTunnelTokenInput = {
+  readonly "x-opencode-ticket"?: string | undefined
+  readonly connectionID: string
+  readonly protocol: 1
+}
+
+export type ExperimentalBrowserTunnelTokenOutput = BrowserTunnelToken
+
+export type ExperimentalBrowserTunnelGrantInput = {
+  readonly connectionID: string
+  readonly target: { readonly host: string; readonly port: number }
+  readonly ports?: ReadonlyArray<number> | undefined
+}
+
+export type ExperimentalBrowserTunnelGrantOutput = void
 
 export type ExperimentalAutomationCreateInput = {
   readonly sessionID?: string | undefined
@@ -5701,29 +5749,43 @@ export type ExperimentalArtifactsViewInput = {
 
 export type ExperimentalArtifactsViewOutput = globalThis.Uint8Array
 
-export type ExperimentalSecretListInput = {
-  readonly projectID?: string | undefined
-  readonly scope?: ("global" | "project") | undefined
+export type ExperimentalDeviceListOutput = { data: Array<DeviceInfo> }["data"]
+
+export type ExperimentalDeviceRemoveInput = { readonly id: string }
+
+export type ExperimentalDeviceRemoveOutput = void
+
+export type ExperimentalDeviceAddInput = { readonly name: string }
+
+export type ExperimentalDeviceAddOutput = { data: DeviceAddResult }["data"]
+
+export type ExperimentalDeviceUpdateInput = {
+  readonly id: string
+  readonly version?: string | undefined
+  readonly mode?: ("drain" | "force") | undefined
 }
 
-export type ExperimentalSecretListOutput = { data: Array<EnvSecretSummary> }["data"]
+export type ExperimentalDeviceUpdateOutput = { data: DeviceUpdateResult }["data"]
 
-export type ExperimentalSecretSetInput = {
-  readonly name: string
-  readonly value: string
-  readonly scope: "global" | "project"
-  readonly projectID?: string | undefined
-}
+export type ExperimentalPairCancelInput = { readonly id: string }
 
-export type ExperimentalSecretSetOutput = { data: EnvSecretSummary }["data"]
+export type ExperimentalPairCancelOutput = void
 
-export type ExperimentalSecretRemoveInput = {
-  readonly name: string
-  readonly scope: "global" | "project"
-  readonly projectID?: string | undefined
-}
+export type ExperimentalPairStatusInput = { readonly id: string }
 
-export type ExperimentalSecretRemoveOutput = void
+export type ExperimentalPairStatusOutput = { data: DevicePairStatus }["data"]
+
+export type ExperimentalDeviceFileTicketInput = { readonly path: string }
+
+export type ExperimentalDeviceFileTicketOutput = { data: DeviceFileTicket }["data"]
+
+export type ExperimentalDeviceFileReadInput = { readonly path: string; readonly ticket?: string | undefined }
+
+export type ExperimentalDeviceFileReadOutput = globalThis.Uint8Array
+
+export type ExperimentalDeviceFileListInput = { readonly path: string }
+
+export type ExperimentalDeviceFileListOutput = { data: Array<DeviceFileEntry> }["data"]
 
 export type ExperimentalJobListInput = {
   readonly sessionID?: string | undefined
@@ -5737,40 +5799,6 @@ export type ExperimentalJobListOutput = { data: Array<JobInfo> }["data"]
 export type ExperimentalJobCancelInput = { readonly id: string; readonly quiet?: boolean | undefined }
 
 export type ExperimentalJobCancelOutput = void
-
-export type ExperimentalMachineListOutput = { data: Array<MachineInfo> }["data"]
-
-export type ExperimentalMachineAddInput = {
-  readonly name: string
-  readonly reach: ReadonlyArray<{ readonly type: "url"; readonly url: string }>
-  readonly replace?: boolean | undefined
-}
-
-export type ExperimentalMachineAddOutput = { data: MachineInvite }["data"]
-
-export type ExperimentalMachineRemoveInput = { readonly name: string }
-
-export type ExperimentalMachineRemoveOutput = void
-
-export type ExperimentalMachineUpdateInput = {
-  readonly name: string
-  readonly version?: string | undefined
-  readonly mode?: ("drain" | "force") | undefined
-}
-
-export type ExperimentalMachineUpdateOutput = { data: MachineUpdateResult }["data"]
-
-export type ExperimentalMachineFileTicketInput = { readonly path: string }
-
-export type ExperimentalMachineFileTicketOutput = { data: MachineFileTicket }["data"]
-
-export type ExperimentalMachineFileReadInput = { readonly path: string; readonly ticket?: string | undefined }
-
-export type ExperimentalMachineFileReadOutput = globalThis.Uint8Array
-
-export type ExperimentalMachineFileListInput = { readonly path: string }
-
-export type ExperimentalMachineFileListOutput = { data: Array<MachineFileEntry> }["data"]
 
 export type ExperimentalPushGetOutput = { data: PushInfo }["data"]
 
@@ -5853,8 +5881,6 @@ export type ExperimentalSpaceUnsubscribeInput = { readonly stream: string; reado
 export type ExperimentalSpaceUnsubscribeOutput = void
 
 export type ExperimentalSpaceResetOutput = void
-
-export type ExperimentalLocationScratchOutput = LocationPublicRef
 
 export type ShellListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 
@@ -6012,7 +6038,9 @@ export type ConfigShellsOutput = Array<ConfigShellOption>
 export type ExperimentalConfigUpdateInput = {
   readonly shell?: string | null | undefined
   readonly agents?: { readonly [x: string]: { readonly model?: string | null } } | undefined
-  readonly experimental?: { readonly mcp_apps?: boolean | null; readonly env_secrets?: boolean | null } | undefined
+  readonly experimental?:
+    | { readonly mcp_apps?: boolean | null; readonly remote_gui_plugins?: boolean | null }
+    | undefined
 }
 
 export type ExperimentalConfigUpdateOutput = void

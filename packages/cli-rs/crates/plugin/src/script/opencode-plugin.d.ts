@@ -221,6 +221,8 @@ declare module "opencode:plugin" {
     cost: number
     shells?: number
     scripts?: number
+    images?: number
+    videos?: number
   }
 
   /** A Markdown code fence. */
@@ -1202,7 +1204,7 @@ declare module "opencode:plugin" {
     model?: string
   }
 
-  /** When it runs: { type: "at", at: "in 20 minutes" | "2026-10-27T09:00" }, { type: "every", every: "1 hour" } or { type: "cron", cron: "0 9 * * 1-5" }, each with an optional tz. Or { type: "event", server, event, args? } for a connected MCP server advertising push delivery. */
+  /** When it runs: { type: "at", at: "in 20 minutes" | "2026-10-27T09:00" }, { type: "every", every: "1 hour" } or { type: "cron", cron: "0 9 * * 1-5" }, each with an optional tz. Or { type: "event", server, event, args? } for an event from a connected MCP server. */
   export type AutomationTrigger = AutomationTriggerAt | AutomationTriggerEvery | AutomationTriggerCron | AutomationTriggerEvent
 
   export type AutomationTrigger1 = AutomationTriggerAt | AutomationTriggerEvery | AutomationTriggerCron | AutomationTriggerEvent
@@ -1314,6 +1316,18 @@ declare module "opencode:plugin" {
     }
     size?: BlobSize | null
     durationMs?: number | null
+  }
+
+  export type BrowserTunnelTarget = {
+    host: string
+    port: number
+  }
+
+  export type BrowserTunnelToken = {
+    ticket: string
+    expiresIn: number
+    protocol: 1
+    path: "/api/experimental/browser/tunnel"
   }
 
   export type CommandInfo = {
@@ -1449,7 +1463,9 @@ declare module "opencode:plugin" {
         catalog?: number
         execution?: number
       }
-      servers?: Record<string, McpLocalConfigEncoded | McpRemoteConfigEncoded>
+      servers?: Record<string, McpLocalConfigEncoded | McpRemoteConfigEncoded | {
+        disabled: true
+      }>
     }
     compaction?: {
       auto?: boolean
@@ -1481,28 +1497,20 @@ declare module "opencode:plugin" {
       console_watches?: boolean
       model_promotions?: boolean
       model_speeds?: boolean
-      full_codemode?: boolean
-      codemode_wait?: boolean
-      subagent_join?: boolean
       codemode_repl?: boolean
-      codemode_shell_timeout?: boolean
       codemode_agents?: boolean
-      machines?: boolean
+      devices?: boolean
       home_memory?: boolean
       project_overlay?: boolean
-      opencode_api?: boolean
-      idle_compaction?: boolean
-      compaction_jobs?: boolean
       sqlite_fts?: boolean
       portkey?: boolean
       bifrost?: boolean
-      identity_status?: boolean
-      browser_stream_tunnel?: boolean
       rich_media?: boolean
       mcp_apps?: boolean
-      no_project?: boolean
       sidebar_multi_select?: boolean
-      env_secrets?: boolean
+      side_threads?: boolean
+      remote_gui_plugins?: boolean
+      full_codemode?: boolean | Record<string, boolean>
       video_generate?: boolean | {
         model?: ConfigModelShort | {
           providerID: string
@@ -1521,7 +1529,7 @@ declare module "opencode:plugin" {
       }
       subagent_depth?: number
       location_idle_timeout?: string | false
-      machine_relays?: string[] | false
+      device_relays?: string[] | false
       policies?: Array<{
         action: "provider.use" | "tool.use" | "experimental.tool.auto" | "experimental.permission.save" | "experimental.server.pair" | "integration.connect" | "integration.use" | "mcp.use" | "skill.use" | "plugin.use" | "websearch.use"
         resource: string
@@ -1736,27 +1744,93 @@ declare module "opencode:plugin" {
 
   export type CredentialValue = CredentialOAuth | CredentialKey | CredentialExternal
 
-  export type EnvSecretID = string
-
-  /** POSIX-style uppercase environment variable name (e.g. ELEVENLABS_API_KEY). */
-  export type EnvSecretName = string
-
-  export type EnvSecretScope = "global" | "project"
-
-  export type EnvSecretSummary = {
-    id: EnvSecretID
-    name: EnvSecretName
-    scope: EnvSecretScope
-    projectID?: ProjectID
-    timeCreated: number
-    timeUpdated: number
+  export type DeviceAddResult = {
+    id: string
+    code: string
+    expires_in: number
   }
 
-  export type EnvSecretUpdated = _Event1<"env_secret.updated", {
-    name: EnvSecretName
-    scope: EnvSecretScope
-    projectID?: ProjectID
-  }>
+  export type DeviceFileEntry = {
+    path: string
+    type: "file" | "directory"
+  }
+
+  export type DeviceFileTicket = {
+    url: string
+    expires?: number | null
+  }
+
+  export type DeviceInfo = {
+    id: string
+    name?: string | null
+    role: string
+    kind: DeviceKind
+    platform?: string | null
+    pairedAt?: number | null
+    lastSeen?: number | null
+    current: boolean
+    status: DeviceStatus
+    runningProcesses?: number | null
+  }
+
+  export type DeviceKind = "worker" | "client" | "legacy"
+
+  export type DevicePairState = "pending" | "paired" | "cancelled" | "expired" | "guess_limit" | "policy"
+
+  export type DevicePairStatus = {
+    id: string
+    status: DevicePairState
+    device?: DeviceSummary | null
+  }
+
+  export type DeviceStatus = {
+    type: "unpaired"
+  } | {
+    type: "offline"
+  } | {
+    type: "online"
+    os?: string
+    arch?: string
+    version?: string
+    connection?: DeviceTransport
+  } | {
+    type: "incompatible"
+    reason: MachineRefusal
+  }
+
+  export type DeviceSummary = {
+    id: string
+    name?: string | null
+    role: string
+    kind: DeviceKind
+    platform?: string | null
+  }
+
+  export type DeviceTransport = {
+    type: "p2p"
+    route?: {
+      path: "direct" | "relayed"
+      rtt?: number | "Infinity" | "-Infinity" | "NaN"
+    }
+  } | {
+    type: "websocket"
+  } | {
+    type: "http"
+  } | {
+    type: "blood-p2p"
+    route?: {
+      path: "direct" | "relayed"
+      rtt: number | "Infinity" | "-Infinity" | "NaN"
+    }
+  }
+
+  export type DeviceUpdateResult = {
+    device: string
+    version: MachineVersion
+    state: MachineUpdateState
+    runningProcesses?: number
+    activeForwards?: number
+  }
 
   export type EventID = string
 
@@ -2496,36 +2570,6 @@ declare module "opencode:plugin" {
 
   export type LocationShutdown = _Event1<"location.shutdown", unknown>
 
-  export type MachineFileEntry = {
-    path: string
-    type: "file" | "directory"
-  }
-
-  export type MachineFileTicket = {
-    url: string
-    expires?: number | null
-  }
-
-  export type MachineInfo = {
-    id: string
-    status: MachineStatus
-  }
-
-  export type MachineInvite = {
-    name: string
-    join: string
-    expires: number
-    reach: Array<MachineReach | {
-      type: "iroh"
-      relays?: string[]
-    }>
-  }
-
-  export type MachineReach = {
-    type: "url"
-    url: string
-  }
-
   export type MachineRefusal = {
     type: "protocol-mismatch"
     worker: number
@@ -2534,40 +2578,7 @@ declare module "opencode:plugin" {
     type: "protocol-error"
   }
 
-  export type MachineStatus = {
-    type: "unpaired"
-  } | {
-    type: "offline"
-  } | {
-    type: "online"
-    os: string
-    arch: string
-    version?: string
-    connection?: MachineTransport
-  } | {
-    type: "incompatible"
-    reason: MachineRefusal
-  }
-
-  export type MachineTransport = {
-    type: "websocket"
-  } | {
-    type: "iroh"
-    route?: {
-      path: "direct" | "relayed"
-      rtt: number | "Infinity" | "-Infinity" | "NaN"
-    }
-  }
-
   export type MachineUpdateMode = "drain" | "force"
-
-  export type MachineUpdateResult = {
-    machine: string
-    version: MachineVersion
-    state: MachineUpdateState
-    runningProcesses?: number
-    activeForwards?: number
-  }
 
   export type MachineUpdateState = "downloading" | "draining" | "restarting" | "up-to-date"
 
@@ -2726,6 +2737,7 @@ declare module "opencode:plugin" {
     supportsThinkingBlockBinding?: boolean
     supportsEffortUpdates?: boolean
     supportsSystemUpdates?: boolean
+    supportsToolUpdates?: ModelToolUpdate[]
     mediaInput?: ModelMediaInput
   }
 
@@ -2809,6 +2821,8 @@ declare module "opencode:plugin" {
     faster: boolean
   }
 
+  export type ModelToolUpdate = "add" | "remove" | "replace"
+
   export type ModelType = "chat" | "decision" | "image" | "video" | "realtime" | "embedding" | "transcription" | "speech" | string
 
   export type ModelUpdated = _Event1<"model.updated", unknown>
@@ -2831,6 +2845,8 @@ declare module "opencode:plugin" {
   export type PairingCode = {
     code: string
     expires_in: number
+    id?: string | null
+    words?: boolean | null
   }
 
   export type PairingSession = {
@@ -3259,32 +3275,6 @@ declare module "opencode:plugin" {
     output?: unknown
   }
 
-  export type SecureInputAsked = _Event1<"secure-input.asked", {
-    id: SecureInputID
-    sessionID: SessionID
-    prompt: string
-    command?: string
-  }>
-
-  export type SecureInputID = string
-
-  export type SecureInputRejected = _Event1<"secure-input.rejected", {
-    sessionID: SessionID
-    requestID: SecureInputID
-  }>
-
-  export type SecureInputReplied = _Event1<"secure-input.replied", {
-    sessionID: SessionID
-    requestID: SecureInputID
-  }>
-
-  export type SecureInputRequest = {
-    id: SecureInputID
-    sessionID: SessionID
-    prompt: string
-    command?: string
-  }
-
   export type ServerInfo = {
     version: string
     pid: number
@@ -3295,7 +3285,13 @@ declare module "opencode:plugin" {
     }
     capabilities?: {
       persistentPty?: boolean | null
+      devices?: {
+        management?: boolean | null
+        p2pPairing?: boolean | null
+        relays?: string[] | null
+      } | null
     } | null
+    relays?: string[] | null
   }
 
   export type SessionAgentSelected = _Event2<"session.agent.selected", {
@@ -4561,7 +4557,7 @@ declare module "opencode:plugin" {
     resetsAt: number
   }
 
-  export type V2Event = LocationShutdown | ModelsDevRefreshed | CredentialUpdated | CredentialSwitched | IntegrationUpdated | ProviderUpdated | ModelUpdated | AgentUpdated | SessionCreated | SessionAgentSelected | SessionModelSelected | SessionMoved | SessionRenamed | SessionMetadataUpdated | SessionPermissions | SessionViewed | SessionArchived | SessionUnarchived | SessionUsageUpdated | SessionDeleted | SessionForked | SessionInboxDelivered | SessionInboxEnqueued | SessionInboxCancelled | SessionInboxDeliveryChanged | SessionExecutionStarted | SessionExecutionSucceeded | SessionExecutionFailed | SessionExecutionInterrupted | SessionInstructionsUpdated | SessionSynthetic | SessionSkillActivated | SessionShellStarted | SessionShellEnded | SessionStepStarted | SessionStepFirstToken | SessionStepStreamed | SessionStepEnded | SessionStepFailed | SessionTextStarted | SessionTextDelta | SessionTextEnded | SessionReasoningStarted | SessionReasoningDelta | SessionReasoningEnded | SessionToolInputStarted | SessionToolInputDelta | SessionToolInputEnded | SessionToolCalled | SessionToolDurable | SessionToolProgress | SessionToolSuccess | SessionToolFailed | SessionRetryScheduled | SessionCompactionStarted | SessionCompactionDelta | SessionCompactionEnded | SessionCompactionFailed | SessionRevertStaged | SessionRevertCleared | SessionRevertCommitted | FilesystemChanged | ReferenceUpdated | PermissionAsked | PermissionReplied | SecureInputAsked | SecureInputReplied | SecureInputRejected | PluginUpdated | ProjectUpdated | WorktreeUpdated | WorktreeResolved | CommandUpdated | ConfigUpdated | SkillUpdated | PtyCreated | PtyUpdated | PtyExited | PtyDeleted | PersistentPtyAdded | PersistentPtyRemoved | PersistentPtyUpdated | ShellCreated | ShellExited | ShellDeleted | ExperimentalJobUpdated | FormCreated | FormReplied | FormCancelled | WebsearchUpdated | ExperimentalPushUpdated | ArtifactUpdated | SessionAssetAdded | SessionAssetUpdated | SessionAssetRemoved | EnvSecretUpdated | SessionStatusUpdated | SessionIdle | TuiPromptAppend | TuiCommandExecute | TuiToastShow | TuiSessionSelect | InstallationUpdated | InstallationUpdateAvailable | VcsBranchUpdated | McpStatusChanged | McpResourcesChanged | ExperimentalMcpEvent | ExperimentalSpaceResync | ExperimentalSpaceUpdated | ExperimentalSpaceDeleted | V2EventRpc | V2EventServerConnected
+  export type V2Event = LocationShutdown | ModelsDevRefreshed | CredentialUpdated | CredentialSwitched | IntegrationUpdated | ProviderUpdated | ModelUpdated | AgentUpdated | SessionCreated | SessionAgentSelected | SessionModelSelected | SessionMoved | SessionRenamed | SessionMetadataUpdated | SessionPermissions | SessionViewed | SessionArchived | SessionUnarchived | SessionUsageUpdated | SessionDeleted | SessionForked | SessionInboxDelivered | SessionInboxEnqueued | SessionInboxCancelled | SessionInboxDeliveryChanged | SessionExecutionStarted | SessionExecutionSucceeded | SessionExecutionFailed | SessionExecutionInterrupted | SessionInstructionsUpdated | SessionSynthetic | SessionSkillActivated | SessionShellStarted | SessionShellEnded | SessionStepStarted | SessionStepFirstToken | SessionStepStreamed | SessionStepEnded | SessionStepFailed | SessionTextStarted | SessionTextDelta | SessionTextEnded | SessionReasoningStarted | SessionReasoningDelta | SessionReasoningEnded | SessionToolInputStarted | SessionToolInputDelta | SessionToolInputEnded | SessionToolCalled | SessionToolDurable | SessionToolProgress | SessionToolSuccess | SessionToolFailed | SessionRetryScheduled | SessionCompactionStarted | SessionCompactionDelta | SessionCompactionEnded | SessionCompactionFailed | SessionRevertStaged | SessionRevertCleared | SessionRevertCommitted | FilesystemChanged | ReferenceUpdated | PermissionAsked | PermissionReplied | PluginUpdated | ProjectUpdated | WorktreeUpdated | WorktreeResolved | CommandUpdated | ConfigUpdated | SkillUpdated | PtyCreated | PtyUpdated | PtyExited | PtyDeleted | PersistentPtyAdded | PersistentPtyRemoved | PersistentPtyUpdated | ShellCreated | ShellExited | ShellDeleted | ExperimentalJobUpdated | FormCreated | FormReplied | FormCancelled | WebsearchUpdated | ExperimentalPushUpdated | ArtifactUpdated | SessionAssetAdded | SessionAssetUpdated | SessionAssetRemoved | SessionStatusUpdated | SessionIdle | TuiPromptAppend | TuiCommandExecute | TuiToastShow | TuiSessionSelect | InstallationUpdated | InstallationUpdateAvailable | VcsBranchUpdated | McpStatusChanged | McpResourcesChanged | ExperimentalMcpEvent | ExperimentalSpaceResync | ExperimentalSpaceUpdated | ExperimentalSpaceDeleted | V2EventRpc | V2EventServerConnected
 
   export type V2EventRpc = {
     id: EventID
@@ -4635,7 +4631,7 @@ declare module "opencode:plugin" {
     type: "websocket"
     url: string
     token: string
-    expiresAt: number | "Infinity" | "-Infinity" | "NaN"
+    expiresAt: number
   }
 
   export type VoiceWebSocketTransportInput = {
@@ -5019,7 +5015,7 @@ declare module "opencode:plugin" {
     }
     event: {
       subscribe: (input?: {
-        types?: Array<("location.shutdown" | "models-dev.refreshed" | "credential.updated" | "credential.switched" | "integration.updated" | "provider.updated" | "model.updated" | "agent.updated" | "session.created" | "session.agent.selected" | "session.model.selected" | "session.moved" | "session.renamed" | "session.metadata.updated" | "session.permissions" | "session.viewed" | "session.archived" | "session.unarchived" | "session.usage.updated" | "session.deleted" | "session.forked" | "session.inbox.delivered" | "session.inbox.enqueued" | "session.inbox.cancelled" | "session.inbox.delivery.changed" | "session.execution.started" | "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" | "session.instructions.updated" | "session.synthetic" | "session.skill.activated" | "session.shell.started" | "session.shell.ended" | "session.step.started" | "session.step.first-token" | "session.step.streamed" | "session.step.ended" | "session.step.failed" | "session.text.started" | "session.text.delta" | "session.text.ended" | "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended" | "session.tool.input.started" | "session.tool.input.delta" | "session.tool.input.ended" | "session.tool.called" | "session.tool.durable" | "session.tool.progress" | "session.tool.success" | "session.tool.failed" | "session.retry.scheduled" | "session.compaction.started" | "session.compaction.delta" | "session.compaction.ended" | "session.compaction.failed" | "session.revert.staged" | "session.revert.cleared" | "session.revert.committed" | "filesystem.changed" | "reference.updated" | "permission.asked" | "permission.replied" | "secure-input.asked" | "secure-input.replied" | "secure-input.rejected" | "plugin.updated" | "project.updated" | "worktree.updated" | "worktree.resolved" | "command.updated" | "config.updated" | "skill.updated" | "pty.created" | "pty.updated" | "pty.exited" | "pty.deleted" | "persistent-pty.added" | "persistent-pty.removed" | "persistent-pty.updated" | "shell.created" | "shell.exited" | "shell.deleted" | "experimental.job.updated" | "form.created" | "form.replied" | "form.cancelled" | "websearch.updated" | "experimental.push.updated" | "artifact.updated" | "session.asset.added" | "session.asset.updated" | "session.asset.removed" | "env_secret.updated" | "session.status" | "session.idle" | "tui.prompt.append" | "tui.command.execute" | "tui.toast.show" | "tui.session.select" | "installation.updated" | "installation.update-available" | "vcs.branch.updated" | "mcp.status.changed" | "mcp.resources.changed" | "experimental.mcp.event") | string>
+        types?: Array<("location.shutdown" | "models-dev.refreshed" | "credential.updated" | "credential.switched" | "integration.updated" | "provider.updated" | "model.updated" | "agent.updated" | "session.created" | "session.agent.selected" | "session.model.selected" | "session.moved" | "session.renamed" | "session.metadata.updated" | "session.permissions" | "session.viewed" | "session.archived" | "session.unarchived" | "session.usage.updated" | "session.deleted" | "session.forked" | "session.inbox.delivered" | "session.inbox.enqueued" | "session.inbox.cancelled" | "session.inbox.delivery.changed" | "session.execution.started" | "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" | "session.instructions.updated" | "session.synthetic" | "session.skill.activated" | "session.shell.started" | "session.shell.ended" | "session.step.started" | "session.step.first-token" | "session.step.streamed" | "session.step.ended" | "session.step.failed" | "session.text.started" | "session.text.delta" | "session.text.ended" | "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended" | "session.tool.input.started" | "session.tool.input.delta" | "session.tool.input.ended" | "session.tool.called" | "session.tool.durable" | "session.tool.progress" | "session.tool.success" | "session.tool.failed" | "session.retry.scheduled" | "session.compaction.started" | "session.compaction.delta" | "session.compaction.ended" | "session.compaction.failed" | "session.revert.staged" | "session.revert.cleared" | "session.revert.committed" | "filesystem.changed" | "reference.updated" | "permission.asked" | "permission.replied" | "plugin.updated" | "project.updated" | "worktree.updated" | "worktree.resolved" | "command.updated" | "config.updated" | "skill.updated" | "pty.created" | "pty.updated" | "pty.exited" | "pty.deleted" | "persistent-pty.added" | "persistent-pty.removed" | "persistent-pty.updated" | "shell.created" | "shell.exited" | "shell.deleted" | "experimental.job.updated" | "form.created" | "form.replied" | "form.cancelled" | "websearch.updated" | "experimental.push.updated" | "artifact.updated" | "session.asset.added" | "session.asset.updated" | "session.asset.removed" | "session.status" | "session.idle" | "tui.prompt.append" | "tui.command.execute" | "tui.toast.show" | "tui.session.select" | "installation.updated" | "installation.update-available" | "vcs.branch.updated" | "mcp.status.changed" | "mcp.resources.changed" | "experimental.mcp.event") | string>
       }) => Promise<void>
     }
     experimental: {
@@ -5146,7 +5142,18 @@ declare module "opencode:plugin" {
         }) => Promise<BlobInfo>
       }
       browser: {
-        tunnel: (input?: {}) => Promise<boolean>
+        tunnel: {
+          grant: (input: {
+            connectionID: unknown
+            target: BrowserTunnelTarget
+            ports?: number[] | null
+          }) => Promise<void>
+          token: (input: {
+            "x-opencode-ticket"?: string
+            connectionID: unknown
+            protocol: 1
+          }) => Promise<BrowserTunnelToken>
+        }
       }
       config: {
         update: (input?: {
@@ -5156,9 +5163,35 @@ declare module "opencode:plugin" {
           }>
           experimental?: {
             mcp_apps?: boolean | null
-            env_secrets?: boolean | null
+            remote_gui_plugins?: boolean | null
           }
         }) => Promise<void>
+      }
+      device: {
+        add: (input: {
+          name: string
+        }) => Promise<DeviceAddResult>
+        file: {
+          list: (input: {
+            path: string
+          }) => Promise<DeviceFileEntry[]>
+          read: (input: {
+            path: string
+            ticket?: string
+          }) => Promise<string>
+          ticket: (input: {
+            path: string
+          }) => Promise<DeviceFileTicket>
+        }
+        list: (input?: {}) => Promise<DeviceInfo[]>
+        remove: (input: {
+          id: string
+        }) => Promise<void>
+        update: (input: {
+          id: string
+          version?: string
+          mode?: MachineUpdateMode
+        }) => Promise<DeviceUpdateResult>
       }
       file: {
         unwatch: (input: {
@@ -5260,37 +5293,6 @@ declare module "opencode:plugin" {
           descendants?: boolean
         }) => Promise<JobInfo[]>
       }
-      location: {
-        scratch: (input?: {}) => Promise<LocationPublicRef>
-      }
-      machine: {
-        add: (input: {
-          name: string
-          reach: MachineReach[]
-          replace?: boolean | null
-        }) => Promise<MachineInvite>
-        file: {
-          list: (input: {
-            path: string
-          }) => Promise<MachineFileEntry[]>
-          read: (input: {
-            path: string
-            ticket?: string
-          }) => Promise<string>
-          ticket: (input: {
-            path: string
-          }) => Promise<MachineFileTicket>
-        }
-        list: (input?: {}) => Promise<MachineInfo[]>
-        remove: (input: {
-          name: string
-        }) => Promise<void>
-        update: (input: {
-          name: string
-          version?: string
-          mode?: MachineUpdateMode
-        }) => Promise<MachineUpdateResult>
-      }
       mcp: {
         add: (input: {
           server: string
@@ -5363,6 +5365,14 @@ declare module "opencode:plugin" {
           }>
         }
       }
+      pair: {
+        cancel: (input: {
+          id: string
+        }) => Promise<void>
+        status: (input: {
+          id: string
+        }) => Promise<DevicePairStatus>
+      }
       persistentPty: {
         connectToken: (input: {
           ptyID: string
@@ -5409,6 +5419,14 @@ declare module "opencode:plugin" {
           }
           title?: string | null
         }) => Promise<PersistentPtyInfo>
+      }
+      plugin: {
+        gui: {
+          bundle: (input: {
+            pluginID: string
+            location?: { directory?: string }
+          }) => Promise<string>
+        }
       }
       push: {
         device: {
@@ -5459,23 +5477,6 @@ declare module "opencode:plugin" {
             until?: number
           }) => Promise<PushSettings>
         }
-      }
-      secret: {
-        list: (input?: {
-          projectID?: string
-          scope?: "global" | "project"
-        }) => Promise<EnvSecretSummary[]>
-        remove: (input: {
-          name: string
-          scope: "global" | "project"
-          projectID?: string
-        }) => Promise<void>
-        set: (input: {
-          name: EnvSecretName
-          value: string
-          scope: EnvSecretScope
-          projectID?: ProjectID
-        }) => Promise<EnvSecretSummary>
       }
       session: {
         asset: (input: {
@@ -5528,6 +5529,22 @@ declare module "opencode:plugin" {
           after?: number
           follow?: boolean
         }) => Promise<void>
+        side: {
+          create: (input: {
+            sessionID: string
+            question: string
+          }) => Promise<SessionInfo>
+          list: (input: {
+            sessionID: string
+          }) => Promise<SessionInfo[]>
+          metadata: (input: {
+            sessionID: string
+          }) => Promise<{
+            mainSessionID: SessionID
+            agent?: AgentID | null
+            model?: ModelRef | null
+          } | null>
+        }
         skill: (input: {
           sessionID: string
           id: SkillID
@@ -5936,26 +5953,10 @@ declare module "opencode:plugin" {
         input?: unknown
       }) => Promise<RpcOutput>
     }
-    secureInput: {
-      cancel: (input: {
-        requestID: string
-        location?: { directory?: string }
-      }) => Promise<void>
-      list: (input?: {
-        location?: { directory?: string }
-      }) => Promise<{
-        location: LocationPublicRef
-        data: SecureInputRequest[]
-      }>
-      submit: (input: {
-        requestID: string
-        location?: { directory?: string }
-        input: string
-      }) => Promise<void>
-    }
     server: {
       connect: (input: {
         code: string
+        name?: string
       }) => Promise<PairingSession>
       info: (input?: {}) => Promise<ServerInfo>
       pair: (input?: {}) => Promise<PairingCode>

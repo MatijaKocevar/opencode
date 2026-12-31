@@ -31,8 +31,16 @@ use serde_json::{Map, Value, json};
 pub use host::{
     DefaultSelection, FileDialogDone, FolderDialogDone, ListedServer, ProjectsHost, TabSummary, on_server,
 };
-pub use jobs::{ProjectsJob, ProjectsReply, RemoteRequest, apply_reply, execute_import, execute_job, execute_local, execute_remote};
-pub use seed::{ProjectSeed, SavedProjects, init_used_projects};
+#[cfg(not(target_arch = "wasm32"))]
+pub use jobs::execute_local;
+pub use jobs::{
+    ProjectsJob, ProjectsReply, RemoteRequest, apply_import_reply, apply_remote_reply, apply_reply,
+    execute_import, execute_job, execute_remote,
+};
+pub use seed::{
+    ProjectSeed, SavedProjects, adopt_closed_project_ids, has_unresolved_closed_projects,
+    init_used_projects, migrate_closed_projects_by_dir,
+};
 
 use host::storage_update_host;
 
@@ -181,6 +189,15 @@ pub fn load_closed_projects(host: &dyn ProjectsHost, server_base: &str) -> Vec<S
     list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()
 }
 
+/// Reads persisted `server.usedProjectIDs` for `server_base` without including in-memory fallbacks.
+pub(crate) fn load_persisted_used_projects(host: &dyn ProjectsHost, server_base: &str) -> HashSet<String> {
+    let Some(v) = host.storage_read_json(home::GLOBAL, "server") else { return HashSet::new() };
+    let Some(list) = v["usedProjectIDs"].get(used_projects_scope(host, server_base)).and_then(Value::as_array) else {
+        return HashSet::new();
+    };
+    list.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()
+}
+
 /// Marks project `id` as used most recently by this client and saves the list in live mode.
 pub fn touch_project(host: &mut dyn ProjectsHost, id: &str) {
     if id.is_empty() {
@@ -192,20 +209,34 @@ pub fn touch_project(host: &mut dyn ProjectsHost, id: &str) {
     {
         host.set_project_active(idx, now);
     }
-    let dir = host.project(id).map(|p| opencode_servers::home::same_directory_key(&p.directory));
-    let reopen_ids: HashSet<String> = host
-        .projects()
-        .iter()
-        .filter(|p| p.id == id || dir.as_deref().is_some_and(|d| opencode_servers::home::same_directory_key(&p.directory) == d))
-        .map(|p| p.id.clone())
-        .collect();
-    let (already_first, was_closed) = {
-        let used = Tracked::untracked(&host.project_state().used);
-        let closed = Tracked::untracked(&host.project_state().closed);
+    let (already_first, has_closed) = {
+        let state = host.project_state();
+        let used = Tracked::untracked(&state.used);
         (
             used.first().map(String::as_str) == Some(id) && !used[1..].iter().any(|x| x == id),
-            closed.iter().any(|x| x == id || reopen_ids.contains(x)),
+            !Tracked::untracked(&state.closed).is_empty(),
         )
+    };
+    let (was_closed, reopen_ids) = if has_closed {
+        let reopen_ids: HashSet<String> = if let Some(dir) = host
+            .project(id)
+            .map(|p| opencode_servers::home::same_directory_cow(&p.directory))
+        {
+            host.projects()
+                .iter()
+                .filter(|p| {
+                    p.id != id && opencode_servers::home::same_directory_cow(&p.directory) == dir
+                })
+                .map(|p| p.id.clone())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let closed = Tracked::untracked(&host.project_state().closed);
+        let was_closed = closed.iter().any(|x| x == id || reopen_ids.contains(x));
+        (was_closed, reopen_ids)
+    } else {
+        (false, HashSet::new())
     };
     if !already_first || was_closed {
         let st = host.project_state_mut();
@@ -235,6 +266,23 @@ pub fn save_used_projects(host: &mut dyn ProjectsHost) {
         if let Some(used) = used.as_object_mut() {
             used.insert(scope.clone(), json!(ids));
         }
+        let closed = m.entry("closedProjectIDs").or_insert_with(|| Value::Object(Map::new()));
+        if let Some(closed) = closed.as_object_mut() {
+            closed.insert(scope, json!(closed_ids));
+        }
+    });
+}
+
+/// Persists only `project_state.closed` (`server.closedProjectIDs`) so migrating superseded closed
+/// IDs never commits an in-memory `StaleFallback` `used` list.
+pub(crate) fn save_closed_projects(host: &mut dyn ProjectsHost) {
+    let Some(base) = host.live_server().map(|s| s.base.clone()) else { return };
+    if !host.persists() {
+        return;
+    }
+    let scope = used_projects_scope(host, &base);
+    let closed_ids = host.project_state().closed.to_vec();
+    storage_update_host(host, home::GLOBAL, "server", |m| {
         let closed = m.entry("closedProjectIDs").or_insert_with(|| Value::Object(Map::new()));
         if let Some(closed) = closed.as_object_mut() {
             closed.insert(scope, json!(closed_ids));

@@ -11,18 +11,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use opencode_ai::error::TimeoutScope;
+use opencode_ai::provider::ModelDefinition;
 use opencode_ai::providers::{
-    baseten,
+    azure, baseten,
     cloudflare_ai_gateway::{self, CloudflareAiGatewayConfig},
     cloudflare_workers_ai::{self, CloudflareWorkersAiConfig},
-    digitalocean, google, openai, opencode, openrouter, typesafe_ai, vercel_ai_gateway,
+    digitalocean, google, google_vertex, openai, opencode, openrouter, typesafe_ai,
+    vercel_ai_gateway,
 };
+use opencode_ai::schema::events::{UsageCost, UsageCostSource};
 use opencode_ai::transport::{BoxFuture, HttpRequest, HttpResponse, Transport, TransportError};
 use opencode_ai::{
     AiErrorReason, ChoiceOption, ChoiceProbability, ChoiceValue, Client, DecisionAnswer,
     DecisionErrorReason, DecisionPart, DecisionQuestion, DecisionRequest, DecisionResponse,
-    HttpOptions, MediaAsset, Model, ModelDefinition, PredicateCriteria, ScoreLevel,
-    ScoreProbability, Timeout, TimeoutConfig, TimeoutScope, Usage, UsageCost, UsageCostSource,
+    HttpOptions, MediaAsset, Model, PredicateCriteria, ScoreLevel, ScoreProbability, Timeout,
+    TimeoutOptions, Usage,
 };
 use opencode_ai_replay::{CassetteTransport, RedactOptions, ReplayOptions};
 use regex::Regex;
@@ -214,11 +218,11 @@ fn json_response(status: u16, body: Value) -> Result<HttpResponse, TransportErro
     let bytes = Bytes::from(serde_json::to_vec(&body).unwrap());
     let mut headers = BTreeMap::new();
     headers.insert("content-type".into(), "application/json".into());
-    Ok(HttpResponse {
+    Ok(HttpResponse::new(
         status,
         headers,
-        body: Box::pin(futures_util::stream::iter(vec![Ok(bytes)])),
-    })
+        Box::pin(futures_util::stream::iter(vec![Ok(bytes)])),
+    ))
 }
 
 fn raw_response(
@@ -228,11 +232,11 @@ fn raw_response(
 ) -> Result<HttpResponse, TransportError> {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".into(), content_type.into());
-    Ok(HttpResponse {
+    Ok(HttpResponse::new(
         status,
         headers,
-        body: Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(body))])),
-    })
+        Box::pin(futures_util::stream::iter(vec![Ok(Bytes::from(body))])),
+    ))
 }
 
 fn parse_req_body(req: &HttpRequest) -> Value {
@@ -319,7 +323,7 @@ async fn replays_typesafe_decision() {
         "typesafe-decision/decides-choice-score-and-predicate-questions",
         ReplayOptions::default(),
     );
-    let model = typesafe_ai::TypeSafeAi::from_env()
+    let model = typesafe_ai::TypesafeAi::from_env()
         .api_key("fixture")
         .decision_with("jev-latest", ModelDefinition::api("system-one"))
         .unwrap();
@@ -540,7 +544,7 @@ async fn decides_through_system_one_with_typesafe_image_assets() {
     let mut req_body = Map::new();
     req_body.insert("request_metadata".into(), json!("value"));
 
-    let model = typesafe_ai::TypeSafeAi::from_env()
+    let model = typesafe_ai::TypesafeAi::from_env()
         .api_key("test")
         .base_url("https://typesafe.test/v1/")
         .header("x-default", "yes")
@@ -675,15 +679,13 @@ async fn sends_lone_input_object_as_system_one_state_and_maps_boolean_choices_ba
     }
     assert_eq!(
         response.usage,
-        Some(Usage {
-            input_tokens: Some(10),
-            output_tokens: Some(2),
-            total_tokens: Some(12),
-            cost: Some(UsageCost {
-                usd: 0.0004,
-                source: UsageCostSource::Provider,
-            }),
-            ..Default::default()
+        Some({
+            let mut v = Usage::default();
+            v.input_tokens = Some(10);
+            v.output_tokens = Some(2);
+            v.total_tokens = Some(12);
+            v.cost = Some(UsageCost::new(0.0004, UsageCostSource::Provider));
+            v
         })
     );
     assert_eq!(
@@ -698,7 +700,7 @@ async fn sends_lone_input_object_as_system_one_state_and_maps_boolean_choices_ba
 
 #[tokio::test]
 async fn rejects_choice_with_both_boolean_and_string_of_same_text_for_system_one() {
-    let model = typesafe_ai::TypeSafeAi::from_env()
+    let model = typesafe_ai::TypesafeAi::from_env()
         .api_key("test")
         .decision("jev-latest");
     let err = offline_client()
@@ -940,6 +942,35 @@ async fn puts_media_in_user_message_inside_baseten_state() {
     );
 }
 
+#[test]
+fn decision_models_use_their_cloud_provider_routes() {
+    let azure = azure::Azure::resource("fixture")
+        .build()
+        .unwrap()
+        .decision("gpt-6-luna");
+    assert_eq!(azure.api().name(), "openai-decisions");
+    assert_eq!(
+        azure.base_url(),
+        Some("https://fixture.openai.azure.com/openai/v1")
+    );
+    assert_eq!(
+        azure.query().get("api-version").map(String::as_str),
+        Some("v1")
+    );
+
+    let vertex = google_vertex::GoogleVertex::builder()
+        .project("fixture")
+        .location("global")
+        .build()
+        .decision("gemini-decision-2")
+        .unwrap();
+    assert_eq!(vertex.api().name(), "google-decisions");
+    assert_eq!(
+        vertex.base_url(),
+        Some("https://aiplatform.googleapis.com/v1beta1/projects/fixture/locations/global")
+    );
+}
+
 #[tokio::test]
 async fn decides_through_openai_decisions() {
     let client = mock_client(|req| {
@@ -1047,11 +1078,11 @@ async fn decides_through_openai_decisions() {
                 ],
                 unit_questions(),
             )
-            .provider_options(opencode_ai::providers::openai::OpenAiDecisionOptions {
-                safety_identifier: Some("user-1".into()),
-                prompt_cache_key: Some("support-v1".into()),
-                ..Default::default()
-            }),
+            .native(
+                opencode_ai::providers::openai::OpenAiDecisionOptions::new()
+                    .safety_identifier("user-1")
+                    .prompt_cache_key("support-v1"),
+            ),
         )
         .await
         .unwrap();
@@ -1245,9 +1276,10 @@ async fn decides_through_google_decisions_with_every_media_kind() {
                 ],
                 qs,
             )
-            .provider_options(opencode_ai::providers::google::GoogleDecisionOptions {
-                media_resolution: Some("low".into()),
-            })
+            .native(
+                opencode_ai::providers::google::GoogleDecisionOptions::new()
+                    .media_resolution("low"),
+            )
             .http(HttpOptions::default().body(json!({ "labels": { "team": "support" } }))),
         )
         .await
@@ -1256,11 +1288,12 @@ async fn decides_through_google_decisions_with_every_media_kind() {
     assert_eq!(response.answers, expected_unit_answers());
     assert_eq!(
         response.usage,
-        Some(Usage {
-            input_tokens: Some(147),
-            output_tokens: Some(0),
-            total_tokens: Some(147),
-            ..Default::default()
+        Some({
+            let mut v = Usage::default();
+            v.input_tokens = Some(147);
+            v.output_tokens = Some(0);
+            v.total_tokens = Some(147);
+            v
         })
     );
     assert_eq!(
@@ -1310,9 +1343,10 @@ async fn sends_ultra_high_resolution_to_google_decisions_images_but_not_video() 
                     "Does the clip match the image?",
                 )],
             )
-            .provider_options(opencode_ai::providers::google::GoogleDecisionOptions {
-                media_resolution: Some("ultra_high".into()),
-            }),
+            .native(
+                opencode_ai::providers::google::GoogleDecisionOptions::new()
+                    .media_resolution("ultra_high"),
+            ),
         )
         .await
         .unwrap();
@@ -1478,7 +1512,7 @@ async fn sends_predicate_criteria_as_system_one_criteria() {
         )
     });
 
-    let model = typesafe_ai::TypeSafeAi::from_env()
+    let model = typesafe_ai::TypesafeAi::from_env()
         .api_key("test")
         .decision("jev-latest");
     let response = client
@@ -1693,7 +1727,7 @@ async fn fails_when_system_one_leaves_question_unanswered() {
         )
     });
 
-    let model = typesafe_ai::TypeSafeAi::from_env()
+    let model = typesafe_ai::TypesafeAi::from_env()
         .api_key("test")
         .decision("jev-latest");
     let err = client
@@ -1712,7 +1746,7 @@ async fn fails_when_system_one_leaves_question_unanswered() {
 
 #[tokio::test]
 async fn rejects_duplicate_question_names_and_empty_questions_before_network() {
-    let model = typesafe_ai::TypeSafeAi::from_env()
+    let model = typesafe_ai::TypesafeAi::from_env()
         .api_key("test")
         .decision("jev-latest");
     let dup = offline_client()
@@ -1922,10 +1956,9 @@ async fn enforces_fake_clock_headers_timeout_on_decide() {
                 "hi",
                 [DecisionQuestion::predicate("ok", "OK?")],
             )
-            .http(HttpOptions::default().timeout(TimeoutConfig {
-                headers: Some(Timeout::Duration(Duration::from_millis(25))),
-                ..Default::default()
-            })),
+            .http(HttpOptions::default().timeout(
+                TimeoutOptions::new().headers(Timeout::Duration(Duration::from_millis(25))),
+            )),
         )
         .await
         .unwrap_err();
